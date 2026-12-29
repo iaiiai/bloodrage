@@ -1,0 +1,398 @@
+/// bloodchanger v0.1 - external Dota 2 ESP overlay. Read-only: the cheat only calls
+/// ReadProcessMemory on dota2.exe and draws into its own layered window.
+namespace bloodchanger
+
+fn log(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(msg)?
+}
+
+fn key_down(vk: u32) -> bool needs { Win32 } {
+    let st = Win32.get_async_key_state(vk.to_i32())
+    (st.to_u16() & 0x8000u16) != 0u16
+}
+
+fn key_name(vk: u32) -> str {
+    match vk {
+        0x70u32 => "F1",
+        0x71u32 => "F2",
+        0x72u32 => "F3",
+        0x73u32 => "F4",
+        0x74u32 => "F5",
+        0x75u32 => "F6",
+        0x76u32 => "F7",
+        0x77u32 => "F8",
+        0x78u32 => "F9",
+        0x79u32 => "F10",
+        0x7Au32 => "F11",
+        0x7Bu32 => "F12",
+        0x2Du32 => "Insert",
+        0x24u32 => "Home",
+        0x23u32 => "End",
+        0x21u32 => "PageUp",
+        0x22u32 => "PageDown",
+        0x2Eu32 => "Delete",
+        _ => "VK-${vk}",
+    }
+}
+
+fn on_off(v: bool) -> str { if v { "ON" } else { "OFF" } }
+
+/// Screen rectangle of the game's client area: (x, y, width, height) in physical pixels.
+fn client_screen_rect(hwnd: u64) -> Option<(i32, i32, i32, i32)> needs { Win32 } {
+    let r = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    if Win32.get_client_rect(hwnd, mut r) == 0 { return .None }
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    if w <= 0 || h <= 0 { return .None }
+    let pt = Point { x: r.left, y: r.top }
+    if Win32.client_to_screen(hwnd, mut pt) == 0 { return .None }
+    .Some((pt.x, pt.y, w, h))
+}
+
+fn hex64(v: u64) -> str {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 0xFu64).to_u8()
+        let ch = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        out.push(ch)
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => "?" }
+}
+
+fn empty_resolved() -> Resolved {
+    Resolved {
+        entity_system_global: 0u64,
+        view_render_global: 0u64,
+        legacy_matrix: .None,
+        entity_source: "",
+        view_source: "",
+        matrix_source: "",
+    }
+}
+
+fn draw_hud(mut img: Image, cfg: Config, palette: Palette, line1: str, line2: str) {
+    let scale = 1u32
+    let th = text_height(scale)
+    let pad = 5
+    let w1 = text_width(line1, scale)
+    let w2 = text_width(line2, scale)
+    let w = imax(w1, w2) + pad * 2
+    let h = th * 2 + 3 + pad * 2
+    img.fill_rect(4, 4, w, h, Color { r: 0u8, g: 0u8, b: 0u8, a: 120u8 })
+    let c = palette.text
+    img.draw_text(4 + pad, 4 + pad, line1, scale, c, true)
+    img.draw_text(4 + pad, 4 + pad + th + 3, line2, scale, c, true)
+}
+
+fn run_app() needs { Win32, Crt, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = Win32.set_process_dpi_aware()
+    let cfg = load_config()?
+    let offs = load_offsets()?
+    let palette = palette_from_config(cfg)
+
+    log("bloodchanger v0.1 - Dota 2 external ESP (read-only)\n")?
+    log("hotkeys: ${key_name(cfg.toggle_key)} toggle ESP | ${key_name(cfg.allies_key)} allies | ${key_name(cfg.exit_key)} exit\n")?
+    log("config: fps=${cfg.fps} scale=${cfg.text_scale} ESP=${on_off(cfg.esp_enabled)} allies=${on_off(cfg.show_allies)} enemies=${on_off(cfg.show_enemies)}\n")?
+
+    let ov = overlay_create()
+    if ov.hwnd == 0u64 {
+        log("error: could not create the overlay window\n")?
+        return
+    }
+
+    let hwnd = 0u64
+    let pid = 0u32
+    let attached = false
+    let process = 0u64
+    let entity_system = 0u64
+    let resolved = empty_resolved()
+    let cache = ClassCache.new()
+    let heroes: Vec<Hero> = Vec.new()
+    let local_team = 0u8
+    let local_hero_found = false
+    let matrix_addr = 0u64
+    let has_matrix = false
+    let matrix = zero_matrix()
+    let img = Image.new(4, 4)
+
+    let last_attach_try = 0u64
+    let last_scan = 0u64
+    let last_matrix_try = 0u64
+    let last_wait_note = 0u64
+    let last_diag = 0u64
+    let prev_toggle = false
+    let prev_allies = false
+    let prev_exit = false
+    let logged_no_window = false
+    let logged_matrix_wait = false
+
+    loop {
+        let frame_start = Win32.get_tick_count64()
+
+        // ---- hotkeys (rising edge) ----
+        let toggle_now = key_down(cfg.toggle_key)
+        if toggle_now && !prev_toggle {
+            cfg.esp_enabled = !cfg.esp_enabled
+            log("ESP ${on_off(cfg.esp_enabled)}\n")?
+        }
+        prev_toggle = toggle_now
+        let allies_now = key_down(cfg.allies_key)
+        if allies_now && !prev_allies {
+            cfg.show_allies = !cfg.show_allies
+            log("allies ${on_off(cfg.show_allies)}\n")?
+        }
+        prev_allies = allies_now
+        let exit_now = key_down(cfg.exit_key)
+        if exit_now && !prev_exit {
+            log("exit\n")?
+            break
+        }
+        prev_exit = exit_now
+
+        // ---- locate the game window / process ----
+        if hwnd == 0u64 || Win32.is_window(hwnd) == 0 || Win32.is_window_visible(hwnd) == 0 {
+            let found = find_dota_window()
+            if found != hwnd {
+                if attached {
+                    let _ = Win32.close_handle(process)
+                    attached = false
+                    entity_system = 0u64
+                    resolved = empty_resolved()
+                    cache = ClassCache.new()
+                    heroes.clear()
+                    local_team = 0u8
+                    local_hero_found = false
+                    has_matrix = false
+                    matrix_addr = 0u64
+                    last_scan = 0u64
+                    last_matrix_try = 0u64
+                    logged_matrix_wait = false
+                }
+                hwnd = found
+                pid = if hwnd != 0u64 { window_process_id(hwnd) } else { 0u32 }
+                if hwnd != 0u64 {
+                    log("Dota 2 window found: hwnd=$hwnd pid=$pid\n")?
+                } else {
+                    logged_no_window = false
+                }
+            }
+        }
+
+        if hwnd == 0u64 {
+            if !logged_no_window {
+                log("waiting for Dota 2 window...\n")?
+                logged_no_window = true
+            }
+            let _ = overlay_present(mut ov, img, 0, 0, false)
+            Win32.sleep(120u32)
+            continue
+        }
+
+        // ---- is the game in the foreground, and where is its client area? ----
+        let foreground = Win32.get_foreground_window()
+        let active = foreground == hwnd && Win32.is_window_visible(hwnd) != 0 && Win32.is_iconic(hwnd) == 0
+        let rect = client_screen_rect(hwnd)
+        if !active || rect is .None {
+            let _ = overlay_present(mut ov, img, 0, 0, false)
+            overlay_pump()
+            Win32.sleep(40u32)
+            continue
+        }
+        let (sx, sy, cw, ch) = rect ?? (0, 0, 0, 0)
+        if img.width != cw || img.height != ch {
+            img = Image.new(cw, ch)
+        }
+
+        // ---- attach (retry every 700 ms) ----
+        let now = Win32.get_tick_count64()
+        if !attached && now - last_attach_try >= 700u64 {
+            last_attach_try = now
+            if attach_dota(pid, offs) is .Some(a) {
+                attached = true
+                process = a.process
+                entity_system = a.entity_system
+                resolved = a.resolved
+                cache = ClassCache.new()
+                heroes.clear()
+                local_team = 0u8
+                local_hero_found = false
+                has_matrix = false
+                matrix_addr = 0u64
+                last_scan = 0u64
+                last_matrix_try = 0u64
+                logged_matrix_wait = false
+                log("attached to dota2.exe pid=$pid | client.dll=0x${hex64(a.client_base)} | entity system=0x${hex64(entity_system)}\n")?
+                log("offsets: entity_system=${resolved.entity_source} view_render=${resolved.view_source} matrix=${resolved.matrix_source}\n")?
+            } else if now - last_wait_note >= 5000u64 {
+                last_wait_note = now
+                log("attached failed (waiting for client.dll / entity system, error=${Win32.get_last_error()})\n")?
+            }
+        }
+
+        // ---- live data ----
+        if attached {
+            // Full identity walk a few times per second; refresh fields every frame in between.
+            let scan_due = now - last_scan >= 250u64 || (local_hero_found == false && now - last_scan >= 1000u64)
+            if scan_due {
+                last_scan = now
+                // The entity system object is stable, but re-read the global in case the game recreated it.
+                let fresh_es = read_u64(process, resolved.entity_system_global) ?? entity_system
+                if is_user_ptr(fresh_es) { entity_system = fresh_es }
+                let res = scan_entities(process, entity_system, offs, mut cache)
+                heroes = move res.heroes
+                local_team = res.local_team
+                local_hero_found = res.local_hero_found
+            } else {
+                let ok = true
+                for h in mut heroes {
+                    if !refresh_hero(process, mut h, offs) { ok = false }
+                }
+                if !ok { last_scan = 0u64 }
+            }
+
+            // View matrix: discover once the local hero exists, then re-read every frame.
+            if local_hero_pos(heroes) is .Some(lp) {
+                if !has_matrix && now - last_matrix_try >= 300u64 {
+                    last_matrix_try = now
+                    if discover_matrix(process, resolved, offs, lp, cw.to_f32(), ch.to_f32()) is .Some(addr) {
+                        matrix_addr = addr
+                        has_matrix = true
+                        logged_matrix_wait = false
+                        log("view matrix found at 0x${hex64(matrix_addr)}\n")?
+                    } else if !logged_matrix_wait {
+                        logged_matrix_wait = true
+                        log("view matrix not found yet, retrying (pinned offset: ${offs.view_render_matrix_offset})\n")?
+                    }
+                }
+                if has_matrix {
+                    if read_matrix(process, matrix_addr) is .Some(m) && matrix_shape_ok(m, cw.to_f32(), ch.to_f32()) {
+                        matrix = m
+                    } else {
+                        has_matrix = false
+                        matrix_addr = 0u64
+                        last_matrix_try = 0u64
+                    }
+                }
+            }
+        }
+
+        // A periodic one-line status in the console helps when offsets need updating.
+        if active && attached && now - last_diag >= 5000u64 {
+            last_diag = now
+            log("diag: heroes=${heroes.len()} local=${local_hero_found} team=${local_team} matrix=${has_matrix} engine=0x${hex64(entity_system)}\n")?
+        }
+
+        // ---- render ----
+        img.clear()
+        let boxes_count = 0u64
+        if attached && has_matrix {
+            let built = build_esp(matrix, heroes, local_team, cw, ch, cfg)
+            boxes_count = built.len()
+            draw_esp(mut img, built, cfg, palette)
+        }
+        let line1 = "bloodchanger v0.1 | ${key_name(cfg.toggle_key)} ESP: ${on_off(cfg.esp_enabled)} | ${key_name(cfg.allies_key)} allies: ${on_off(cfg.show_allies)} | ${key_name(cfg.exit_key)} exit"
+        let line2 = if !attached {
+            "waiting for dota2.exe..."
+        } else if !local_hero_found {
+            "attached; waiting for local hero (menu or hero select)"
+        } else if !has_matrix {
+            "hero found; searching for the view matrix..."
+        } else {
+            "tracking ${boxes_count} hero boxes | heroes in memory: ${heroes.len()}"
+        }
+        draw_hud(mut img, cfg, palette, line1, line2)
+        let _ = overlay_present(mut ov, img, sx, sy, true)
+        overlay_pump()
+
+        // ---- frame pacing ----
+        let frame_ms = 1000u64 / clamp_fps(cfg.fps).to_u64()
+        let elapsed = Win32.get_tick_count64() - frame_start
+        if elapsed < frame_ms {
+            Win32.sleep((frame_ms - elapsed).to_u32())
+        }
+    }
+
+    if attached { let _ = Win32.close_handle(process) }
+    overlay_destroy(mut ov)
+}
+
+/// --demo: draws fake heroes for a few seconds so the overlay and renderer can be checked
+/// without Dota 2 running. No game process is opened.
+fn run_demo() needs { Win32, Crt, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = Win32.set_process_dpi_aware()
+    let cfg = load_config()?
+    let palette = palette_from_config(cfg)
+    let ov = overlay_create()
+    if ov.hwnd == 0u64 {
+        log("error: could not create the overlay window\n")?
+        return
+    }
+    let cw = 1280
+    let ch = 720
+    let img = Image.new(cw, ch)
+    // Synthetic camera: 1200 units back, pitched down, 16:9, 60 degree vertical FOV.
+    let aspect = cw.to_f32() / ch.to_f32()
+    let sy_v = 1.7320508f32
+    let sx_v = sy_v / aspect
+    let m = Matrix4 { m: [
+        sx_v, 0.0, 0.0, 0.0,
+        0.0, sy_v * 0.6, sy_v * 0.8, 0.0,
+        0.0, 0.8, -0.6, 1200.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+    let local = Hero {
+        entity: 0u64, index: 0u32, hero_id: 14, team: 2u8, health: 950, max_health: 1200,
+        mana: 300.0f32, max_mana: 500.0f32, level: 11, pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        is_local: true, is_illusion: false,
+    }
+    log("demo mode: fake heroes on a layered overlay, press ${key_name(cfg.exit_key)} to stop early\n")?
+    log("hotkeys still work: ${key_name(cfg.toggle_key)} ESP, ${key_name(cfg.allies_key)} allies\n")?
+    let prev_toggle = false
+    let prev_allies = false
+    let frame = 0u64
+    let total_frames = 1000u64 // ~10 seconds at 100 fps
+    while frame < total_frames {
+        let toggle_now = key_down(cfg.toggle_key)
+        if toggle_now && !prev_toggle { cfg.esp_enabled = !cfg.esp_enabled }
+        prev_toggle = toggle_now
+        let allies_now = key_down(cfg.allies_key)
+        if allies_now && !prev_allies { cfg.show_allies = !cfg.show_allies }
+        prev_allies = allies_now
+        if key_down(cfg.exit_key) { break }
+
+        // Slide one ally and one enemy back and forth so the overlay visibly tracks.
+        let t = (frame % 400u64).to_f32() / 400.0f32
+        let swing = (if t < 0.5f32 { t * 2.0f32 } else { 2.0f32 - t * 2.0f32 }) - 0.5f32
+        let heroes: Vec<Hero> = [
+            Hero { ..local },
+            Hero { entity: 0u64, index: 1u32, hero_id: 1, team: 2u8, health: 740, max_health: 1100, mana: 220.0f32, max_mana: 480.0f32, level: 10, pos: Vec3 { x: 280.0f32 + swing * 260.0f32, y: 120.0f32, z: 0.0 }, is_local: false, is_illusion: false },
+            Hero { entity: 0u64, index: 2u32, hero_id: 2, team: 3u8, health: 380, max_health: 1500, mana: 90.0f32, max_mana: 380.0f32, level: 12, pos: Vec3 { x: -360.0f32 + swing * 300.0f32, y: 220.0f32, z: 0.0 }, is_local: false, is_illusion: false },
+            Hero { entity: 0u64, index: 3u32, hero_id: 35, team: 3u8, health: 80, max_health: 700, mana: 40.0f32, max_mana: 0.0, level: 8, pos: Vec3 { x: 90.0f32, y: 700.0f32, z: 0.0 }, is_local: false, is_illusion: false },
+            Hero { entity: 0u64, index: 4u32, hero_id: 5, team: 3u8, health: 900, max_health: 900, mana: 300.0f32, max_mana: 600.0f32, level: 9, pos: Vec3 { x: -100.0f32, y: -50.0f32, z: 0.0 }, is_local: false, is_illusion: true },
+        ]
+        let boxes = build_esp(m, heroes, 2u8, cw, ch, cfg)
+        img.clear()
+        draw_esp(mut img, boxes, cfg, palette)
+        let line1 = "bloodchanger v0.1 DEMO | ${key_name(cfg.toggle_key)} ESP: ${on_off(cfg.esp_enabled)} | ${key_name(cfg.allies_key)} allies: ${on_off(cfg.show_allies)} | ${key_name(cfg.exit_key)} exit"
+        let line2 = "fake heroes: ${boxes.len()} boxes | this overlay is layered, click-through and topmost"
+        draw_hud(mut img, cfg, palette, line1, line2)
+        let _ = overlay_present(mut ov, img, 80, 80, true)
+        overlay_pump()
+        Win32.sleep(10u32)
+        frame += 1u64
+    }
+    let _ = overlay_present(mut ov, img, 0, 0, false)
+    overlay_destroy(mut ov)
+    log("demo finished\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let demo = args.len() > 0u64 && args[0] == "--demo"
+    provide { Win32 } {
+        provide { Crt } {
+            if demo { run_demo()? } else { run_app()? }
+        }
+    }
+}

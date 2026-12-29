@@ -1,0 +1,448 @@
+/// Live Dota 2 access: attach (read-only), signature resolution, entity walk, hero refresh and
+/// view-matrix discovery. Nothing here writes to the game process.
+namespace bloodchanger
+
+const HERO_CLASS_NAME: str = "C_DOTA_BaseNPC_Hero"
+const CONTROLLER_CLASS_NAME: str = "C_DOTAPlayerController"
+const HANDLE_INDEX_MASK: u32 = 0x1FFF
+
+fn is_user_ptr(p: u64) -> bool {
+    p >= 0x10000u64 && p < 0x0000_7FFF_FFFF_0000u64
+}
+
+// ---------------------------------------------------------------------------
+// Window / process
+// ---------------------------------------------------------------------------
+
+fn find_dota_window() -> u64 needs { Win32 } {
+    let title: [u16] = [68u16, 111, 116, 97, 32, 50, 0] // "Dota 2"
+    let hwnd = Win32.find_window_w(0u64, title)
+    if hwnd != 0 { return hwnd }
+    let upper: [u16] = [68u16, 79, 84, 65, 32, 50, 0] // "DOTA 2"
+    Win32.find_window_w(0u64, upper)
+}
+
+fn window_process_id(hwnd: u64) -> u32 needs { Win32 } {
+    let pid = 0u32
+    let _ = Win32.get_window_thread_process_id(hwnd, mut pid)
+    pid
+}
+
+// ---------------------------------------------------------------------------
+// Signature resolution
+// ---------------------------------------------------------------------------
+
+struct Resolved {
+    pub entity_system_global: u64,
+    pub view_render_global: u64,
+    pub legacy_matrix: Option<u64>,
+    pub entity_source: str,
+    pub view_source: str,
+    pub matrix_source: str,
+}
+
+fn resolve_offsets(image: [u8], client_base: u64, offs: Offsets) -> Resolved {
+    // CGameEntitySystem* global: main signature, alternate signature, then the built-in RVA.
+    let es_sig = scan_rip(image, offs.entity_system_sig, 3u64, 7u64)
+    let es_alt: Option<u64> = if es_sig.is_none() { scan_rip(image, offs.entity_system_sig_alt, 3u64, 7u64) } else { .None }
+    let es_global = if es_sig is .Some(rva) {
+        client_base + rva
+    } else if es_alt is .Some(rva) {
+        client_base + rva
+    } else {
+        client_base + offs.entity_system_rva
+    }
+    let entity_source = if es_sig is .Some(_) { "sig" } else if es_alt is .Some(_) { "sig-alt" } else { "rva-fallback" }
+
+    // CDOTAViewRender* global.
+    let vr_sig = scan_rip(image, offs.view_render_sig, 3u64, 7u64)
+    let vr_global = if vr_sig is .Some(rva) { client_base + rva } else { client_base + offs.view_render_rva }
+    let view_source = if vr_sig is .Some(_) { "sig" } else { "rva-fallback" }
+
+    // Pre-7.42 static view matrix (may be absent on current builds).
+    let legacy: Option<u64> = if offs.legacy_view_matrix_rva != 0u64 {
+        .Some(client_base + offs.legacy_view_matrix_rva)
+    } else {
+        match scan_rip(image, offs.view_matrix_sig, 3u64, 7u64) {
+            .Some(rva) => .Some(client_base + rva),
+            .None => .None,
+        }
+    }
+    let matrix_source = if legacy is .Some(_) { "static" } else { "view-render-scan" }
+
+    Resolved {
+        entity_system_global: es_global,
+        view_render_global: vr_global,
+        legacy_matrix: legacy,
+        entity_source: entity_source,
+        view_source: view_source,
+        matrix_source: matrix_source,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attach
+// ---------------------------------------------------------------------------
+
+struct Attached {
+    pub process: u64,
+    pub pid: u32,
+    pub client_base: u64,
+    pub entity_system: u64,
+    pub resolved: Resolved,
+}
+
+fn attach_dota(pid: u32, offs: Offsets) -> Option<Attached> needs { Win32 } {
+    if pid == 0u32 { return .None }
+    let process = Win32.open_process(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid)
+    if process == 0u64 { return .None }
+
+    let .Some(info) = module_info(process, pid, "client.dll") else {
+        let _ = Win32.close_handle(process)
+        return .None
+    }
+    let (client_base, client_size) = info
+    let .Some(image) = read_module_image(process, client_base, client_size) else {
+        let _ = Win32.close_handle(process)
+        return .None
+    }
+    let resolved = resolve_offsets(image, client_base, offs)
+    let entity_system = read_u64(process, resolved.entity_system_global) ?? 0u64
+    if !is_user_ptr(entity_system) {
+        let _ = Win32.close_handle(process)
+        return .None
+    }
+    .Some(Attached {
+        process: process,
+        pid: pid,
+        client_base: client_base,
+        entity_system: entity_system,
+        resolved: resolved,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Entity walk
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct ClassCache {
+    pub hero_name_ptr: u64,
+    pub controller_name_ptr: u64,
+}
+
+fn ClassCache.new() -> ClassCache {
+    ClassCache { hero_name_ptr: 0u64, controller_name_ptr: 0u64 }
+}
+
+/// Compares the NUL-terminated byte string in the game process at `addr` with `expected`.
+fn cstr_matches(process: u64, addr: u64, expected: str) -> bool needs { Win32 } {
+    let n = expected.len()
+    if n == 0u64 || n >= 64u64 { return false }
+    let buf: [u8; 64] = [0u8; 64]
+    if !read_bytes(process, addr, mut buf[0..n + 1u64]) { return false }
+    for i in 0..n {
+        if buf[i] != expected.byte(i) { return false }
+    }
+    buf[n] == 0u8
+}
+
+fn read_origin(process: u64, entity: u64, offs: Offsets) -> Option<Vec3> needs { Win32 } {
+    let scene = read_u64(process, entity + offs.m_pGameSceneNode) ?? 0u64
+    if !is_user_ptr(scene) { return .None }
+    let p1 = read_vec3(process, scene + offs.origin_offset) ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    if p1.is_finite() && !p1.is_zero() { return .Some(p1) }
+    let p2 = if offs.origin_fallback_offset != offs.origin_offset {
+        read_vec3(process, scene + offs.origin_fallback_offset) ?? Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    }
+    if p2.is_finite() && !p2.is_zero() { return .Some(p2) }
+    // World origin (0,0,0) is a real map coordinate (the river), so a finite zero is accepted.
+    if p1.is_finite() { return .Some(p1) }
+    if p2.is_finite() { return .Some(p2) }
+    .None
+}
+
+fn read_hero(process: u64, identity: u64, entity: u64, offs: Offsets) -> Option<Hero> needs { Win32 } {
+    let health = read_i32(process, entity + offs.m_iHealth)?
+    let max_health = read_i32(process, entity + offs.m_iMaxHealth)?
+    if max_health <= 0 || max_health > 10_000_000 { return .None }
+    let pos = read_origin(process, entity, offs)?
+    let team = read_u8(process, entity + offs.m_iTeamNum) ?? 0u8
+    let mana = read_f32(process, entity + offs.m_flMana) ?? 0.0f32
+    let max_mana = read_f32(process, entity + offs.m_flMaxMana) ?? 0.0f32
+    let level = read_i32(process, entity + offs.m_iCurrentLevel) ?? 0
+    let hero_id = read_i32(process, entity + offs.m_iHeroID) ?? 0
+    let is_illusion = (read_u8(process, entity + offs.m_bIsIllusion) ?? 0u8) != 0u8
+    let handle = read_u32(process, identity + offs.identity_handle) ?? 0u32
+    .Some(Hero {
+        entity: entity,
+        index: handle & HANDLE_INDEX_MASK,
+        hero_id: hero_id,
+        team: team,
+        health: health,
+        max_health: max_health,
+        mana: mana,
+        max_mana: max_mana,
+        level: level,
+        pos: pos,
+        is_local: false,
+        is_illusion: is_illusion,
+    })
+}
+
+struct ScanResult {
+    pub heroes: Vec<Hero>,
+    pub local_team: u8,
+    pub local_hero_found: bool,
+    pub local_handle: u32,
+    pub identities: u32,
+    pub hero_identities: u32,
+}
+
+/// Walks the entity identity list once. Finds every hero and the local player's controller
+/// (for the assigned-hero handle and a team fallback).
+fn scan_entities(process: u64, entity_system: u64, offs: Offsets, mut cache: ClassCache) -> ScanResult needs { Win32 } {
+    let out = ScanResult {
+        heroes: Vec.new(),
+        local_team: 0u8,
+        local_hero_found: false,
+        local_handle: 0u32,
+        identities: 0u32,
+        hero_identities: 0u32,
+    }
+    let controller_team = 0u8
+    let local_handle = 0u32
+    let controller_seen = false
+
+    let first = read_u64(process, entity_system + offs.entity_system_first_identity) ?? 0u64
+    let current = first
+    let guard = 0u32
+    while is_user_ptr(current) && guard < 32768u32 {
+        guard += 1
+        out.identities += 1
+
+        let entity = read_u64(process, current + offs.identity_entity) ?? 0u64
+        if is_user_ptr(entity) {
+            let binding = read_u64(process, current + offs.identity_schema) ?? 0u64
+            if is_user_ptr(binding) {
+                let name_obj = read_u64(process, binding + offs.schema_class_name) ?? 0u64
+                if is_user_ptr(name_obj) {
+                    let name_ptr = read_u64(process, name_obj + offs.schema_name) ?? 0u64
+                    if is_user_ptr(name_ptr) {
+                        // Hero?
+                        let is_hero = if cache.hero_name_ptr != 0u64 && name_ptr == cache.hero_name_ptr {
+                            true
+                        } else {
+                            cstr_matches(process, name_ptr, HERO_CLASS_NAME)
+                        }
+                        if is_hero {
+                            cache.hero_name_ptr = name_ptr
+                            out.hero_identities += 1
+                            if read_hero(process, current, entity, offs) is .Some(h) {
+                                out.heroes.push(h)
+                            }
+                        } else {
+                            // Local player controller?
+                            let is_controller = if cache.controller_name_ptr != 0u64 && name_ptr == cache.controller_name_ptr {
+                                true
+                            } else {
+                                cstr_matches(process, name_ptr, CONTROLLER_CLASS_NAME)
+                            }
+                            if is_controller {
+                                cache.controller_name_ptr = name_ptr
+                                let is_local = (read_u8(process, entity + offs.m_bIsLocalPlayerController) ?? 0u8) != 0u8
+                                if is_local {
+                                    controller_seen = true
+                                    local_handle = (read_u32(process, entity + offs.m_hAssignedHero) ?? 0u32) & HANDLE_INDEX_MASK
+                                    let t = read_u8(process, entity + offs.m_iTeamNum) ?? 0u8
+                                    if t == 2u8 || t == 3u8 { controller_team = t }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let next = read_u64(process, current + offs.identity_next) ?? 0u64
+        if !is_user_ptr(next) || next == current { break }
+        current = next
+    }
+
+    // Mark the local hero and derive the local team.
+    if local_handle != 0u32 || controller_seen {
+        out.local_handle = local_handle
+        let n = out.heroes.len()
+        for i in 0..n {
+            if local_handle != 0u32 && out.heroes[i].index == local_handle {
+                out.heroes[i].is_local = true
+                out.local_hero_found = true
+                let t = out.heroes[i].team
+                if t == 2u8 || t == 3u8 { out.local_team = t }
+                break
+            }
+        }
+    }
+    if out.local_team == 0u8 { out.local_team = controller_team }
+    out
+}
+
+/// Re-reads fast-changing fields of a hero found by the last full scan. False means the entity
+/// moved/gone and a fresh scan is needed.
+fn refresh_hero(process: u64, mut h: Hero, offs: Offsets) -> bool needs { Win32 } {
+    let health = read_i32(process, h.entity + offs.m_iHealth) ?? -1
+    let max_health = read_i32(process, h.entity + offs.m_iMaxHealth) ?? 0
+    if max_health <= 0 || max_health > 10_000_000 { return false }
+    let .Some(pos) = read_origin(process, h.entity, offs) else { return false }
+    h.health = health
+    h.max_health = max_health
+    h.team = read_u8(process, h.entity + offs.m_iTeamNum) ?? h.team
+    h.mana = read_f32(process, h.entity + offs.m_flMana) ?? 0.0f32
+    h.max_mana = read_f32(process, h.entity + offs.m_flMaxMana) ?? 0.0f32
+    h.level = read_i32(process, h.entity + offs.m_iCurrentLevel) ?? h.level
+    h.is_illusion = (read_u8(process, h.entity + offs.m_bIsIllusion) ?? 0u8) != 0u8
+    h.pos = pos
+    true
+}
+
+// ---------------------------------------------------------------------------
+// View matrix
+// ---------------------------------------------------------------------------
+
+fn read_matrix(process: u64, addr: u64) -> Option<Matrix4> needs { Win32 } {
+    if !is_user_ptr(addr) { return .None }
+    let buf: [u8; 64] = [0u8; 64]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    .Some(matrix_at(buf, 0u64))
+}
+
+/// Reads up to `len` bytes into a fresh Vec; returns None when the read fails.
+fn read_buffer(process: u64, addr: u64, len: u64) -> Option<Vec<u8>> needs { Win32 } {
+    if !is_user_ptr(addr) || len == 0u64 { return .None }
+    let buf: Vec<u8> = Vec.filled(len, 0u8)
+    if !read_bytes(process, addr, mut buf.items.slice_mut(0u64, len)) { return .None }
+    .Some(move buf)
+}
+
+/// Tries several read sizes and returns the first buffer that could be read completely.
+fn read_first_buffer(process: u64, addr: u64, sizes: [u64]) -> Option<Vec<u8>> needs { Win32 } {
+    for size in sizes {
+        if read_buffer(process, addr, size) is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// Collects user-mode pointers stored at 8-byte aligned offsets in `buf` (skipping duplicates
+/// is not needed: scanning the same target twice costs microseconds and happens once).
+fn collect_pointers(buf: [u8], max: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let n = buf.len()
+    if n < 8u64 { return out }
+    let count = n / 8u64
+    let i = 0u64
+    while i < count && out.len() < max.to_u64() {
+        let o = i * 8u64
+        let p = 0u64
+        for k in 0..8u64 { p = p | (buf[o + k].to_u64() << (k * 8u64)) }
+        if is_user_ptr(p) && p % 8u64 == 0u64 { out.push(p) }
+        i += 1
+    }
+    out
+}
+
+/// Finds the world-to-screen matrix. Order:
+///   1. explicit offsets.json override (view_render + offset)
+///   2. the pre-7.42 static matrix, if its signature still matches
+///   3. scan the CDOTAViewRender object, then objects it points to (depth 2)
+/// Every candidate is scored against the local hero position (see matrix_fit_score).
+fn discover_matrix(
+    process: u64,
+    resolved: Resolved,
+    offs: Offsets,
+    local_pos: Vec3,
+    width: f32,
+    height: f32,
+) -> Option<u64> needs { Win32 } {
+    let view_render = read_u64(process, resolved.view_render_global) ?? 0u64
+
+    // 1. explicit pin
+    if offs.view_render_matrix_offset != 0u64 && is_user_ptr(view_render) {
+        let addr = view_render + offs.view_render_matrix_offset
+        if read_matrix(process, addr) is .Some(m) && matrix_fit_score(m, local_pos, width, height) is .Some(_) {
+            return .Some(addr)
+        }
+    }
+
+    // 2. legacy static matrix
+    if resolved.legacy_matrix is .Some(addr) {
+        if read_matrix(process, addr) is .Some(m) && matrix_fit_score(m, local_pos, width, height) is .Some(_) {
+            return .Some(addr)
+        }
+    }
+
+    // 3. view render object + pointed-to objects
+    if !is_user_ptr(view_render) { return .None }
+    let sizes: [u64; 5] = [0x10000u64, 0x8000u64, 0x4000u64, 0x2000u64, 0x1000u64]
+    let .Some(obj_buf) = read_first_buffer(process, view_render, sizes) else { return .None }
+
+    if find_matrix_in(obj_buf, local_pos, width, height) is .Some(found) {
+        let (at, _m, _score) = found
+        return .Some(view_render + at)
+    }
+
+    // Depth 1: scan objects referenced by the view render object.
+    let ptrs = collect_pointers(obj_buf, 48u32)
+    let depth1_done = 0u32
+    for p in ptrs {
+        if p == view_render { continue }
+        let .Some(child) = read_buffer(process, p, 0x1000u64) else { continue }
+        if find_matrix_in(child, local_pos, width, height) is .Some(found) {
+            let (at, _m, _score) = found
+            return .Some(p + at)
+        }
+        depth1_done += 1
+        if depth1_done >= 32u32 { break }
+    }
+
+    // Depth 2: objects referenced by the first few depth-1 objects.
+    let d1 = 0u32
+    for p in collect_pointers(obj_buf, 16u32) {
+        if p == view_render { continue }
+        let .Some(child) = read_buffer(process, p, 0x800u64) else { continue }
+        let grandchildren = collect_pointers(child, 16u32)
+        for g in grandchildren {
+            if g == p || g == view_render { continue }
+            let .Some(leaf) = read_buffer(process, g, 0x800u64) else { continue }
+            if find_matrix_in(leaf, local_pos, width, height) is .Some(found) {
+                let (at, _m, _score) = found
+                return .Some(g + at)
+            }
+        }
+        d1 += 1
+        if d1 >= 8u32 { break }
+    }
+    .None
+}
+
+test "is_user_ptr accepts game addresses and rejects null/small/kernel addresses" {
+    assert is_user_ptr(0x10000u64)
+    assert is_user_ptr(0x7FF6_1234_0000u64)
+    assert !is_user_ptr(0u64)
+    assert !is_user_ptr(0xFFFFu64)
+    assert !is_user_ptr(0xFFFF_8000_0000_0000u64)
+}
+
+test "collect_pointers finds aligned user pointers in a byte buffer" {
+    // Two pointers: 0x10000 (aligned) and 0x18000 (aligned), plus an unaligned 0x10004 and zero.
+    let buf: Vec<u8> = Vec.filled(40u64, 0u8)
+    let vals: [u64; 5] = [0x10000u64, 0x10004u64, 0u64, 0x18000u64, 0xFFFF_8000_0000_1000u64]
+    for i in 0..5u64 {
+        let o = i * 8u64
+        for k in 0..8u64 { buf[o + k] = ((vals[i] >> (k * 8u64)) & 0xFFu64).to_u8() }
+    }
+    let ptrs = collect_pointers(buf, 16u32)
+    assert ptrs.len() == 2u64
+    assert ptrs[0] == 0x10000u64 && ptrs[1] == 0x18000u64
+}

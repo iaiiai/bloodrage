@@ -1,0 +1,182 @@
+/// Click-through layered overlay window. It never takes focus: WS_EX_NOACTIVATE + WS_EX_TRANSPARENT,
+/// topmost, tool window, per-pixel alpha via UpdateLayeredWindow on a top-down 32-bit DIB.
+namespace bloodchanger
+
+@derive(Copy)
+struct Overlay {
+    pub hwnd: u64,
+    pub mem_dc: u64,
+    pub bitmap: u64,
+    pub bits: u64,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+}
+
+fn empty_overlay() -> Overlay {
+    Overlay { hwnd: 0u64, mem_dc: 0u64, bitmap: 0u64, bits: 0u64, width: 0, height: 0, visible: false }
+}
+
+fn overlay_create() -> Overlay needs { Win32 } {
+    let o = empty_overlay()
+    let class_name: [u16] = [83u16, 84, 65, 84, 73, 67, 0] // "STATIC" (built-in class, no WndProc needed)
+    let title: [u16] = [98u16, 108, 111, 111, 100, 99, 104, 97, 110, 103, 101, 114, 0] // "bloodchanger"
+    let instance = Win32.get_module_handle_w(Option<[u16]>.None)
+    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    let hwnd = Win32.create_window_ex_w(
+        ex_style,
+        class_name,
+        title,
+        WS_POPUP,
+        0,
+        0,
+        64,
+        64,
+        0u64,
+        0u64,
+        instance,
+        0u64,
+    )
+    if hwnd == 0u64 { return o }
+    o.hwnd = hwnd
+    o.mem_dc = Win32.create_compatible_dc(0u64)
+    o
+}
+
+fn overlay_destroy(mut o: Overlay) needs { Win32 } {
+    if o.bitmap != 0u64 {
+        let _ = Win32.delete_object(o.bitmap)
+        o.bitmap = 0u64
+        o.bits = 0u64
+    }
+    if o.mem_dc != 0u64 {
+        let _ = Win32.delete_dc(o.mem_dc)
+        o.mem_dc = 0u64
+    }
+    if o.hwnd != 0u64 {
+        let _ = Win32.destroy_window(o.hwnd)
+        o.hwnd = 0u64
+    }
+    o.width = 0
+    o.height = 0
+    o.visible = false
+}
+
+fn empty_bitmap_info(width: i32, height: i32) -> BitmapInfo {
+    BitmapInfo {
+        header: BitmapInfoHeader {
+            size: 40u32,
+            width: width,
+            height: -height, // negative height = top-down DIB, rows match the image buffer
+            planes: 1u16,
+            bit_count: 32u16,
+            compression: 0u32, // BI_RGB
+            size_image: 0u32,
+            x_pels_per_meter: 0,
+            y_pels_per_meter: 0,
+            clr_used: 0u32,
+            clr_important: 0u32,
+        },
+        colors: [0u32; 4],
+    }
+}
+
+/// (Re)creates the DIB section when the game's client size changes.
+fn Overlay.ensure_surface(mut o: Overlay, width: i32, height: i32) -> bool needs { Win32 } {
+    if o.hwnd == 0u64 || o.mem_dc == 0u64 || width <= 0 || height <= 0 { return false }
+    if o.bitmap != 0u64 && o.width == width && o.height == height { return true }
+    let bmi = empty_bitmap_info(width, height)
+    let bits = 0u64
+    let bitmap = Win32.create_dib_section(o.mem_dc, mut bmi, DIB_RGB_COLORS, mut bits, 0u64, 0u32)
+    if bitmap == 0u64 || bits == 0u64 { return false }
+    let old = Win32.select_object(o.mem_dc, bitmap)
+    if old != 0u64 { let _ = Win32.delete_object(old) }
+    o.bitmap = bitmap
+    o.bits = bits
+    o.width = width
+    o.height = height
+    true
+}
+
+/// Uploads the image to the layered window at client-area origin (x, y). When `show` is false
+/// the overlay hides itself and keeps its previous surface.
+fn overlay_present(mut o: Overlay, img: Image, screen_x: i32, screen_y: i32, show: bool) -> bool needs { Win32, Crt } {
+    if o.hwnd == 0u64 { return false }
+    if !show {
+        if o.visible {
+            let _ = Win32.show_window(o.hwnd, SW_HIDE)
+            o.visible = false
+        }
+        return true
+    }
+    if !o.ensure_surface(img.width, img.height) { return false }
+    let bytes = img.width.to_u64() * img.height.to_u64() * 4u64
+    let _ = Crt.memset(o.bits, 0, bytes)
+    let _ = Crt.memcpy(o.bits, img.pixels.view_of(), bytes)
+
+    if !o.visible {
+        // Show without activating so the game keeps keyboard focus.
+        let _ = Win32.show_window(o.hwnd, SW_SHOWNOACTIVATE)
+        o.visible = true
+    }
+    let dst_pt = Point { x: screen_x, y: screen_y }
+    let size = Size { cx: img.width, cy: img.height }
+    let src_pt = Point { x: 0, y: 0 }
+    let blend = BlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0u8,
+        source_constant_alpha: 255u8,
+        alpha_format: AC_SRC_ALPHA,
+    }
+    let screen_dc = Win32.get_dc(0u64)
+    let ok = Win32.update_layered_window(
+        o.hwnd,
+        screen_dc,
+        mut dst_pt,
+        mut size,
+        o.mem_dc,
+        mut src_pt,
+        0u32,
+        mut blend,
+        ULW_ALPHA,
+    )
+    let _ = Win32.release_dc(0u64, screen_dc)
+    ok != 0
+}
+
+/// Drains pending window messages so the overlay never blocks the message queue.
+fn overlay_pump() needs { Win32 } {
+    let msg = Msg {
+        hwnd: 0u64,
+        message: 0u32,
+        pad: 0u32,
+        wparam: 0u64,
+        lparam: 0u64,
+        time: 0u32,
+        pt: Point { x: 0, y: 0 },
+        private: 0u32,
+    }
+    let guard = 0u32
+    while guard < 64u32 && Win32.peek_message_w(mut msg, 0u64, 0u32, 0u32, PM_REMOVE) != 0 {
+        guard += 1u32
+    }
+}
+
+test "empty_bitmap_info describes a top-down 32-bit DIB" {
+    let bmi = empty_bitmap_info(1920, 1080)
+    assert bmi.header.size == 40u32
+    assert bmi.header.width == 1920 && bmi.header.height == -1080
+    assert bmi.header.planes == 1u16 && bmi.header.bit_count == 32u16
+    assert bmi.header.compression == 0u32
+    assert std.mem.size_of<BitmapInfo>() == 56u64
+}
+
+test "Win32 struct layouts match the C ABI" {
+    assert std.mem.size_of<Rect>() == 16u64
+    assert std.mem.size_of<Point>() == 8u64
+    assert std.mem.size_of<Size>() == 8u64
+    assert std.mem.size_of<BlendFunction>() == 4u64
+    assert std.mem.size_of<BitmapInfoHeader>() == 40u64
+    assert std.mem.size_of<ModuleEntry32W>() == 1080u64
+    assert std.mem.size_of<Msg>() == 48u64
+}

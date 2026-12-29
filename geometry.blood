@@ -1,0 +1,47 @@
+/// Small math types shared by memory reading, projection and ESP layout.
+namespace bloodchanger
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn Vec3.is_finite(v: Vec3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+fn Vec3.is_zero(v: Vec3) -> bool {
+    std.f32.abs(v.x) < 0.001f32 && std.f32.abs(v.y) < 0.001f32 && std.f32.abs(v.z) < 0.001f32
+}
+
+fn Vec3.distance(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+test "Vec3 distance and finiteness" {
+    let a = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let b = Vec3 { x: 3.0, y: 4.0, z: 0.0 }
+    assert a.distance(b) == 5.0f32
+    assert a.is_finite() && !a.is_zero() == false || a.is_zero()
+    let nan = Vec3 { x: 0.0 / 0.0, y: 0.0, z: 0.0 }
+    assert !nan.is_finite()
+}

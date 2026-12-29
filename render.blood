@@ -1,0 +1,213 @@
+/// Software 2D renderer. Draws into an RGBA (premultiplied u32, layout 0xAARRGGBB) pixel
+/// buffer; the overlay then blits that buffer into the layered window's DIB section.
+namespace bloodchanger
+
+struct Image {
+    pub pixels: Vec<u32>,
+    pub width: i32,
+    pub height: i32,
+}
+
+fn Image.new(width: i32, height: i32) -> Image {
+    let w = if width > 0 { width.to_u64() } else { 0u64 }
+    let h = if height > 0 { height.to_u64() } else { 0u64 }
+    Image { pixels: Vec.filled(w * h, 0u32), width: width, height: height }
+}
+
+fn Image.clear(mut img: Image) {
+    let n = img.pixels.len()
+    for i in 0..n { img.pixels[i] = 0u32 }
+}
+
+fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Writes one premultiplied pixel, ignoring out-of-bounds coordinates.
+fn Image.put_pixel(mut img: Image, x: i32, y: i32, bgra: u32) {
+    if x < 0 || y < 0 || x >= img.width || y >= img.height { return }
+    img.pixels[y.to_u64() * img.width.to_u64() + x.to_u64()] = bgra
+}
+
+/// Alpha-blends one straight-alpha color over the existing pixel (source-over).
+fn Image.blend_pixel(mut img: Image, x: i32, y: i32, color: Color) {
+    if x < 0 || y < 0 || x >= img.width || y >= img.height { return }
+    let idx = y.to_u64() * img.width.to_u64() + x.to_u64()
+    if color.a == 255u8 {
+        img.pixels[idx] = color.premultiplied_bgra()
+        return
+    }
+    if color.a == 0u8 { return }
+    let dst = img.pixels[idx]
+    let a = color.a.to_u32()
+    let inv = 255u32 - a
+    let sr = color.r.to_u32() * a / 255u32
+    let sg = color.g.to_u32() * a / 255u32
+    let sb = color.b.to_u32() * a / 255u32
+    let dr = (dst >> 16) & 0xFFu32
+    let dg = (dst >> 8) & 0xFFu32
+    let db = dst & 0xFFu32
+    let da = (dst >> 24) & 0xFFu32
+    let or = sr + dr * inv / 255u32
+    let og = sg + dg * inv / 255u32
+    let ob = sb + db * inv / 255u32
+    let oa = a + da * inv / 255u32
+    img.pixels[idx] = (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+fn Image.fill_rect(mut img: Image, x: i32, y: i32, w: i32, h: i32, color: Color) {
+    if w <= 0 || h <= 0 || color.a == 0u8 { return }
+    let x0 = imax(x, 0)
+    let y0 = imax(y, 0)
+    let x1 = imin(x + w, img.width)
+    let y1 = imin(y + h, img.height)
+    if x0 >= x1 || y0 >= y1 { return }
+    if color.a == 255u8 {
+        let bgra = color.premultiplied_bgra()
+        let yy = y0
+        while yy < y1 {
+            let row = yy.to_u64() * img.width.to_u64()
+            let xx = x0
+            while xx < x1 {
+                img.pixels[row + xx.to_u64()] = bgra
+                xx += 1
+            }
+            yy += 1
+        }
+    } else {
+        let yy = y0
+        while yy < y1 {
+            let xx = x0
+            while xx < x1 {
+                img.blend_pixel(xx, yy, color)
+                xx += 1
+            }
+            yy += 1
+        }
+    }
+}
+
+fn Image.outline_rect(mut img: Image, x: i32, y: i32, w: i32, h: i32, thickness: i32, color: Color) {
+    if w <= 0 || h <= 0 || thickness <= 0 { return }
+    let t = imin(thickness, imin(w, h))
+    img.fill_rect(x, y, w, t, color)
+    img.fill_rect(x, y + h - t, w, t, color)
+    img.fill_rect(x, y, t, h, color)
+    img.fill_rect(x + w - t, y, t, h, color)
+}
+
+fn text_width(text: str, scale: u32) -> i32 {
+    let n = text.len()
+    if n == 0 { return 0 }
+    ((n * 6u64 - 1u64) * scale.to_u64()).to_i32()
+}
+
+fn text_height(scale: u32) -> i32 {
+    (7u64 * scale.to_u64()).to_i32()
+}
+
+fn glyph_for(ch: u8) -> [u8; 5] {
+    let c = if ch < 32u8 || ch > 126u8 { 63u8 } else { ch }
+    glyph_columns(c)
+}
+
+fn Image.draw_text(mut img: Image, x: i32, y: i32, text: str, scale: u32, color: Color, shadow: bool) {
+    if scale == 0u32 || text.len() == 0 || color.a == 0u8 { return }
+    if shadow {
+        let sh = Color { r: 0u8, g: 0u8, b: 0u8, a: 190u8 }
+        img.draw_text_raw(x + scale.to_i32(), y + scale.to_i32(), text, scale, sh)
+    }
+    img.draw_text_raw(x, y, text, scale, color)
+}
+
+fn Image.draw_text_raw(mut img: Image, x: i32, y: i32, text: str, scale: u32, color: Color) {
+    let s = scale.to_i32()
+    let n = text.len()
+    let mut_x = x
+    for i in 0..n {
+        let g = glyph_for(text.byte(i))
+        for col in 0..5u64 {
+            let bits = g[col]
+            if bits == 0u8 { continue }
+            for row in 0..7u64 {
+                if (bits >> row.to_u8()) & 1u8 != 0u8 {
+                    img.fill_rect(
+                        mut_x + col.to_i32() * s,
+                        y + row.to_i32() * s,
+                        s,
+                        s,
+                        color,
+                    )
+                }
+            }
+        }
+        mut_x += 6 * s
+    }
+}
+
+fn Image.draw_text_centered(mut img: Image, cx: i32, y: i32, text: str, scale: u32, color: Color, shadow: bool) {
+    let w = text_width(text, scale)
+    img.draw_text(cx - w / 2, y, text, scale, color, shadow)
+}
+
+fn Image.draw_text_right(mut img: Image, right_x: i32, y: i32, text: str, scale: u32, color: Color, shadow: bool) {
+    let w = text_width(text, scale)
+    img.draw_text(right_x - w, y, text, scale, color, shadow)
+}
+
+test "fill_rect writes inside and clips at the edges" {
+    let img = Image.new(32, 16)
+    let red = Color.rgb(255, 0, 0)
+    img.fill_rect(4, 4, 10, 5, red)
+    assert img.pixels[4u64 * 32u64 + 4u64] == 0xFFFF_0000u32
+    assert img.pixels[8u64 * 32u64 + 13u64] == 0xFFFF_0000u32
+    assert img.pixels[4u64 * 32u64 + 3u64] == 0u32
+    assert img.pixels[4u64 * 32u64 + 14u64] == 0u32
+    assert img.pixels[9u64 * 32u64 + 4u64] == 0u32
+    img.fill_rect(-5, -5, 10, 10, red)
+    assert img.pixels[0] == 0xFFFF_0000u32
+    assert img.pixels[4u64 * 32u64 + 4u64] == 0xFFFF_0000u32
+    assert img.pixels[5u64 * 32u64 + 0u64] == 0u32
+    assert img.pixels[0u64 * 32u64 + 5u64] == 0u32
+}
+
+test "alpha blend mixes source over destination" {
+    let img = Image.new(4, 4)
+    img.fill_rect(0, 0, 4, 4, Color.rgb(255, 255, 255))
+    img.fill_rect(1, 1, 2, 2, Color { r: 0u8, g: 0u8, b: 0u8, a: 128u8 })
+    let px = img.pixels[1u64 * 4u64 + 1u64]
+    // white * (255-128)/255 = 127, opaque output
+    assert ((px >> 24) & 0xFFu32) == 255u32
+    assert ((px >> 16) & 0xFFu32) == 127u32
+    assert ((px >> 8) & 0xFFu32) == 127u32
+    assert (px & 0xFFu32) == 127u32
+    assert img.pixels[0] == 0xFFFF_FFFFu32
+}
+
+test "outline draws four borders and leaves the middle empty" {
+    let img = Image.new(16, 16)
+    let c = Color.rgb(0, 255, 0)
+    img.outline_rect(2, 2, 10, 8, 2, c)
+    assert img.pixels[2u64 * 16u64 + 2u64] == 0xFF00_FF00u32
+    assert img.pixels[3u64 * 16u64 + 11u64] == 0xFF00_FF00u32
+    assert img.pixels[9u64 * 16u64 + 2u64] == 0xFF00_FF00u32
+    assert img.pixels[9u64 * 16u64 + 11u64] == 0xFF00_FF00u32
+    assert img.pixels[5u64 * 16u64 + 6u64] == 0u32
+    assert img.pixels[4u64 * 16u64 + 4u64] == 0u32 // thickness 2 ends at x=3, y=3
+}
+
+test "text width and glyph pixels" {
+    assert text_width("", 2u32) == 0
+    assert text_width("A", 1u32) == 5
+    assert text_width("AB", 2u32) == 22
+    assert text_height(2u32) == 14
+    let img = Image.new(32, 16)
+    let white = Color.rgb(255, 255, 255)
+    img.draw_text(0, 0, "A", 1u32, white, false)
+    // 'A' column 0 is 0x7E: rows 1..6 set, row 0 clear.
+    assert img.pixels[0] == 0u32
+    assert img.pixels[1u64 * 32u64 + 0u64] == 0xFFFF_FFFFu32
+    assert img.pixels[6u64 * 32u64 + 0u64] == 0xFFFF_FFFFu32
+    assert img.pixels[7u64 * 32u64 + 0u64] == 0u32
+    // Space between glyphs (column 5) stays empty.
+    assert img.pixels[3u64 * 32u64 + 5u64] == 0u32
+}

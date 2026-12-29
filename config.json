@@ -1,0 +1,21 @@
+{
+  "esp_enabled": true,
+  "show_allies": true,
+  "show_enemies": true,
+  "show_names": true,
+  "show_distance": true,
+  "show_mana": true,
+  "show_hp_text": false,
+  "max_distance": 0.0,
+  "toggle_key": 117,
+  "allies_key": 118,
+  "exit_key": 119,
+  "fps": 144,
+  "text_scale": 2,
+  "ally_color": "#46E36B",
+  "enemy_color": "#FF4655",
+  "hp_color": "#3CE05A",
+  "mana_color": "#3C8CFF",
+  "text_color": "#FFFFFF",
+  "bar_bg_color": "#10141A"
+}

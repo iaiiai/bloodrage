@@ -1,0 +1,209 @@
+/// User settings loaded from config.json. Every key is optional: missing keys keep the
+/// defaults below, so a config can be as small as {"esp_enabled": false}.
+namespace bloodchanger
+
+struct Config {
+    pub esp_enabled: bool,
+    pub show_allies: bool,
+    pub show_enemies: bool,
+    pub show_names: bool,
+    pub show_distance: bool,
+    pub show_mana: bool,
+    pub show_hp_text: bool,
+    pub max_distance: f64,
+    pub toggle_key: u32,
+    pub allies_key: u32,
+    pub exit_key: u32,
+    pub fps: u32,
+    pub text_scale: u32,
+    pub ally_color: str,
+    pub enemy_color: str,
+    pub hp_color: str,
+    pub mana_color: str,
+    pub text_color: str,
+    pub bar_bg_color: str,
+}
+
+fn Config.default() -> Config {
+    Config {
+        esp_enabled: true,
+        show_allies: true,
+        show_enemies: true,
+        show_names: true,
+        show_distance: true,
+        show_mana: true,
+        show_hp_text: false,
+        max_distance: 0.0,
+        toggle_key: 0x75u32, // F6
+        allies_key: 0x76u32, // F7
+        exit_key: 0x77u32, // F8
+        fps: 144u32,
+        text_scale: 2u32,
+        ally_color: "#46E36B",
+        enemy_color: "#FF4655",
+        hp_color: "#3CE05A",
+        mana_color: "#3C8CFF",
+        text_color: "#FFFFFF",
+        bar_bg_color: "#10141A",
+    }
+}
+
+/// Decode shape: every field optional so partial JSON works.
+@derive(std.Json, std.Default)
+struct ConfigJson {
+    @std.Json(default: true) esp_enabled: Option<bool>,
+    @std.Json(default: true) show_allies: Option<bool>,
+    @std.Json(default: true) show_enemies: Option<bool>,
+    @std.Json(default: true) show_names: Option<bool>,
+    @std.Json(default: true) show_distance: Option<bool>,
+    @std.Json(default: true) show_mana: Option<bool>,
+    @std.Json(default: true) show_hp_text: Option<bool>,
+    @std.Json(default: true) max_distance: Option<f64>,
+    @std.Json(default: true) toggle_key: Option<u32>,
+    @std.Json(default: true) allies_key: Option<u32>,
+    @std.Json(default: true) exit_key: Option<u32>,
+    @std.Json(default: true) fps: Option<u32>,
+    @std.Json(default: true) text_scale: Option<u32>,
+    @std.Json(default: true) ally_color: Option<str>,
+    @std.Json(default: true) enemy_color: Option<str>,
+    @std.Json(default: true) hp_color: Option<str>,
+    @std.Json(default: true) mana_color: Option<str>,
+    @std.Json(default: true) text_color: Option<str>,
+    @std.Json(default: true) bar_bg_color: Option<str>,
+}
+
+fn config_from_json(j: ConfigJson) -> Config {
+    Config {
+        esp_enabled: j.esp_enabled ?? true,
+        show_allies: j.show_allies ?? true,
+        show_enemies: j.show_enemies ?? true,
+        show_names: j.show_names ?? true,
+        show_distance: j.show_distance ?? true,
+        show_mana: j.show_mana ?? true,
+        show_hp_text: j.show_hp_text ?? false,
+        max_distance: j.max_distance ?? 0.0,
+        toggle_key: j.toggle_key ?? 0x75u32,
+        allies_key: j.allies_key ?? 0x76u32,
+        exit_key: j.exit_key ?? 0x77u32,
+        fps: j.fps ?? 144u32,
+        text_scale: j.text_scale ?? 2u32,
+        ally_color: (j.ally_color ?? "#46E36B").clone(),
+        enemy_color: (j.enemy_color ?? "#FF4655").clone(),
+        hp_color: (j.hp_color ?? "#3CE05A").clone(),
+        mana_color: (j.mana_color ?? "#3C8CFF").clone(),
+        text_color: (j.text_color ?? "#FFFFFF").clone(),
+        bar_bg_color: (j.bar_bg_color ?? "#10141A").clone(),
+    }
+}
+
+@derive(Copy)
+pub struct Palette {
+    pub ally: Color,
+    pub enemy: Color,
+    pub hp: Color,
+    pub mana: Color,
+    pub text: Color,
+    pub bar_bg: Color,
+}
+
+fn palette_from_config(cfg: Config) -> Palette {
+    Palette {
+        ally: parse_hex_color(cfg.ally_color, Color.rgb(70, 227, 107)),
+        enemy: parse_hex_color(cfg.enemy_color, Color.rgb(255, 70, 85)),
+        hp: parse_hex_color(cfg.hp_color, Color.rgb(60, 224, 90)),
+        mana: parse_hex_color(cfg.mana_color, Color.rgb(60, 140, 255)),
+        text: parse_hex_color(cfg.text_color, Color.rgb(255, 255, 255)),
+        bar_bg: parse_hex_color(cfg.bar_bg_color, Color.rgb(16, 20, 26)),
+    }
+}
+
+fn clamp_fps(fps: u32) -> u32 {
+    if fps < 15u32 { return 15u32 }
+    if fps > 360u32 { return 360u32 }
+    fps
+}
+
+fn clamp_text_scale(scale: u32) -> u32 {
+    if scale < 1u32 { return 1u32 }
+    if scale > 5u32 { return 5u32 }
+    scale
+}
+
+fn config_json_text() -> str {
+    // Encoded by hand so the generated config reads like documentation instead of one line.
+    "{
+  \"esp_enabled\": true,
+  \"show_allies\": true,
+  \"show_enemies\": true,
+  \"show_names\": true,
+  \"show_distance\": true,
+  \"show_mana\": true,
+  \"show_hp_text\": false,
+  \"max_distance\": 0.0,
+  \"toggle_key\": 117,
+  \"allies_key\": 118,
+  \"exit_key\": 119,
+  \"fps\": 144,
+  \"text_scale\": 2,
+  \"ally_color\": \"#46E36B\",
+  \"enemy_color\": \"#FF4655\",
+  \"hp_color\": \"#3CE05A\",
+  \"mana_color\": \"#3C8CFF\",
+  \"text_color\": \"#FFFFFF\",
+  \"bar_bg_color\": \"#10141A\"
+}
+"
+}
+
+/// Loads config.json from the current working directory. A missing file is recreated from
+/// the defaults; a broken file falls back to defaults with a console note.
+fn load_config() -> Config needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("config.json")? {
+        let text = std.sys.Fs.read_text("config.json") catch {
+            std.sys.IoError { .. } => return Config.default(),
+            std.Malformed { .. } => return Config.default(),
+        }
+        let j = std.json.decode<ConfigJson>(text) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.write_out("config.json is invalid, using defaults\n")?
+                return Config.default()
+            }
+        }
+        return config_from_json(j)
+    }
+    std.sys.write_text("config.json", config_json_text())?
+    Config.default()
+}
+
+test "Config default enables the v0.1 feature set and sane hotkeys" {
+    let c = Config.default()
+    assert c.esp_enabled && c.show_allies && c.show_enemies
+    assert c.show_names && c.show_distance && c.show_mana
+    assert c.toggle_key == 0x75u32 && c.allies_key == 0x76u32 && c.exit_key == 0x77u32
+    assert c.fps == 144u32 && c.text_scale == 2u32
+    let parsed = std.json.decode<ConfigJson>(config_json_text()) ?? ConfigJson.default()
+    let twice = config_from_json(parsed)
+    assert twice.esp_enabled && twice.fps == 144u32 && twice.enemy_color == "#FF4655"
+}
+
+test "partial Config JSON keeps defaults for missing keys" {
+    let partial = std.json.decode<ConfigJson>("{\"esp_enabled\":false,\"fps\":60}") ?? ConfigJson.default()
+    let cfg = config_from_json(partial)
+    assert !cfg.esp_enabled && cfg.fps == 60u32 && cfg.toggle_key == 0x75u32
+    assert cfg.show_allies && cfg.enemy_color == "#FF4655"
+    let empty = std.json.decode<ConfigJson>("{}") ?? ConfigJson.default()
+    let d = config_from_json(empty)
+    assert d.esp_enabled && d.text_scale == 2u32 && d.ally_color == "#46E36B"
+}
+
+test "palette falls back to defaults on bad colors" {
+    let cfg = Config { enemy_color: "nope", ally_color: "#010203", ..Config.default() }
+    let p = palette_from_config(cfg)
+    assert p.ally.r == 1u8 && p.ally.g == 2u8 && p.ally.b == 3u8
+    assert p.enemy.r == 255u8 && p.enemy.g == 70u8 && p.enemy.b == 85u8
+}
+
+test "fps and text scale are clamped to sane ranges" {
+    assert clamp_fps(0) == 15u32 && clamp_fps(9999) == 360u32 && clamp_fps(144) == 144u32
+    assert clamp_text_scale(0) == 1u32 && clamp_text_scale(99) == 5u32 && clamp_text_scale(3) == 3u32
+}

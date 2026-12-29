@@ -1,0 +1,77 @@
+/// Straight-alpha RGBA colors and "#RRGGBB" parsing for config.json.
+namespace bloodchanger
+
+@derive(Copy)
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r: r, g: g, b: b, a: 255u8 }
+}
+
+fn Color.with_alpha(c: Color, a: u8) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a: a }
+}
+
+fn Color.scale(c: Color, num: u32, den: u32) -> Color {
+    if den == 0 { return c }
+    Color {
+        r: (c.r.to_u32() * num / den).to_u8(),
+        g: (c.g.to_u32() * num / den).to_u8(),
+        b: (c.b.to_u32() * num / den).to_u8(),
+        a: c.a,
+    }
+}
+
+fn Color.premultiplied_bgra(c: Color) -> u32 {
+    let a = c.a.to_u32()
+    let r = (c.r.to_u32() * a / 255u32) << 16
+    let g = (c.g.to_u32() * a / 255u32) << 8
+    let b = c.b.to_u32() * a / 255u32
+    a << 24 | r | g | b
+}
+
+fn parse_hex_color(text: str, fallback: Color) -> Color {
+    let t = text.trim()
+    let start = if t.starts_with("#") { 1u64 } else { 0u64 }
+    if t.len() - start != 6u64 { return fallback }
+    let r = match hex_byte(t, start) { .Some(v) => v, .None => return fallback }
+    let g = match hex_byte(t, start + 2u64) { .Some(v) => v, .None => return fallback }
+    let b = match hex_byte(t, start + 4u64) { .Some(v) => v, .None => return fallback }
+    Color.rgb(r, g, b)
+}
+
+fn hex_byte(text: str, at: u64) -> Option<u8> {
+    let hi = hex_digit(text.byte(at))?
+    let lo = hex_digit(text.byte(at + 1))?
+    .Some(hi * 16u8 + lo)
+}
+
+fn hex_digit(ch: u8) -> Option<u8> {
+    if ch >= 48u8 && ch <= 57u8 { return .Some(ch - 48u8) }
+    if ch >= 97u8 && ch <= 102u8 { return .Some(ch - 97u8 + 10u8) }
+    if ch >= 65u8 && ch <= 70u8 { return .Some(ch - 65u8 + 10u8) }
+    .None
+}
+
+test "parse_hex_color reads #RRGGBB and rejects garbage" {
+    let fb = Color.rgb(1, 2, 3)
+    let c = parse_hex_color("#FF8040", fb)
+    assert c.r == 255u8 && c.g == 128u8 && c.b == 64u8 && c.a == 255u8
+    let c2 = parse_hex_color("00ff10", fb)
+    assert c2.r == 0u8 && c2.g == 255u8 && c2.b == 16u8
+    let bad = parse_hex_color("#xyz", fb)
+    assert bad.r == 1u8 && bad.g == 2u8 && bad.b == 3u8
+}
+
+test "premultiplied_bgra packs AARRGGBB little-endian" {
+    let c = Color { r: 0xFFu8, g: 0x80u8, b: 0x00u8, a: 0x80u8 }
+    // a = 128: premultiplied r = 128, g = 64, b = 0 -> 0x80_80_40_00
+    assert c.premultiplied_bgra() == 0x8080_4000u32
+    let opaque = Color.rgb(0x12, 0x34, 0x56).premultiplied_bgra()
+    assert opaque == 0xFF12_3456u32
+}

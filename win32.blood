@@ -1,0 +1,190 @@
+/// Win32 bindings used by bloodchanger. Everything here is read-only against Dota 2:
+/// kernel32 for process memory / modules, user32 for window tracking, input and the
+/// layered overlay window, gdi32 for the DIB we upload with UpdateLayeredWindow.
+namespace bloodchanger
+
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Size {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BlendFunction {
+    pub blend_op: u8,
+    pub blend_flags: u8,
+    pub source_constant_alpha: u8,
+    pub alpha_format: u8,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BitmapInfoHeader {
+    pub size: u32,
+    pub width: i32,
+    pub height: i32,
+    pub planes: u16,
+    pub bit_count: u16,
+    pub compression: u32,
+    pub size_image: u32,
+    pub x_pels_per_meter: i32,
+    pub y_pels_per_meter: i32,
+    pub clr_used: u32,
+    pub clr_important: u32,
+}
+
+/// BITMAPINFO: a 40-byte header plus room for a palette (unused at 32 bpp).
+@repr(C)
+@derive(Copy)
+pub struct BitmapInfo {
+    pub header: BitmapInfoHeader,
+    pub colors: [u32; 4],
+}
+
+/// MODULEENTRY32W (x64 layout, 1080 bytes).
+@repr(C)
+pub struct ModuleEntry32W {
+    pub size: u32,
+    pub module_id: u32,
+    pub process_id: u32,
+    pub global_count: u32,
+    pub process_count: u32,
+    pub base_addr: u64,
+    pub base_size: u32,
+    pub pad: u32,
+    pub module_handle: u64,
+    pub module_name: [u16; 256],
+    pub exe_path: [u16; 260],
+}
+
+/// MSG (x64 layout, 48 bytes). Only used to drain the overlay's message queue.
+@repr(C)
+@derive(Copy)
+pub struct Msg {
+    pub hwnd: u64,
+    pub message: u32,
+    pub pad: u32,
+    pub wparam: u64,
+    pub lparam: u64,
+    pub time: u32,
+    pub pt: Point,
+    pub private: u32,
+}
+
+extern service Win32 {
+    // kernel32
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn read_process_memory(process: u64, addr: u64, @ptr mut buf: [u8], size: u64, mut bytes_read: u64) -> i32 = "ReadProcessMemory"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn create_toolhelp32_snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    fn module32_first_w(snapshot: u64, mut entry: ModuleEntry32W) -> i32 = "Module32FirstW"
+    fn module32_next_w(snapshot: u64, mut entry: ModuleEntry32W) -> i32 = "Module32NextW"
+    fn get_module_handle_w(@ptr name: Option<[u16]>) -> u64 = "GetModuleHandleW"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn sleep(ms: u32) = "Sleep"
+    fn virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_free(addr: u64, size: u64, free_type: u32) -> i32 = "VirtualFree"
+
+    // user32
+    fn find_window_w(cls: u64, @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn get_window_thread_process_id(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId"
+    fn get_client_rect(hwnd: u64, mut rect: Rect) -> i32 = "GetClientRect"
+    fn client_to_screen(hwnd: u64, mut pt: Point) -> i32 = "ClientToScreen"
+    fn get_foreground_window() -> u64 = "GetForegroundWindow"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn is_window_visible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic"
+    fn get_async_key_state(vk: i32) -> i16 = "GetAsyncKeyState"
+    fn set_process_dpi_aware() -> i32 = "SetProcessDPIAware"
+    fn create_window_ex_w(
+        ex_style: u32,
+        @ptr class_name: [u16],
+        @ptr window_name: [u16],
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        instance: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExW"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn update_layered_window(
+        hwnd: u64,
+        dst_dc: u64,
+        mut dst_pt: Point,
+        mut size: Size,
+        src_dc: u64,
+        mut src_pt: Point,
+        key: u32,
+        mut blend: BlendFunction,
+        flags: u32,
+    ) -> i32 = "UpdateLayeredWindow"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn peek_message_w(mut msg: Msg, hwnd: u64, min_msg: u32, max_msg: u32, remove: u32) -> i32 = "PeekMessageW"
+
+    // gdi32
+    fn create_compatible_dc(hdc: u64) -> u64 = "CreateCompatibleDC"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+    fn create_dib_section(hdc: u64, mut bmi: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn select_object(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn delete_object(obj: u64) -> i32 = "DeleteObject"
+}
+
+/// CRT memory helpers. Taking the destination as an integer address lets us clear and
+/// blit the DIB section that CreateDIBSection hands back.
+extern service Crt {
+    fn memset(dst: u64, value: i32, n: u64) -> u64 = "memset"
+    fn memcpy(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memcpy"
+}
+
+// Window styles
+pub const WS_POPUP: u32 = 0x8000_0000
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080
+pub const WS_EX_LAYERED: u32 = 0x0008_0000
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000
+pub const SW_HIDE: i32 = 0
+pub const SW_SHOWNOACTIVATE: i32 = 4
+pub const ULW_ALPHA: u32 = 2
+pub const AC_SRC_OVER: u8 = 0
+pub const AC_SRC_ALPHA: u8 = 1
+pub const DIB_RGB_COLORS: u32 = 0
+
+// Process access: read-only on purpose, v0.1 never writes into the game.
+pub const PROCESS_VM_READ: u32 = 0x0010
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400
+pub const TH32CS_SNAPMODULE: u32 = 0x0000_0008
+pub const TH32CS_SNAPMODULE32: u32 = 0x0000_0010
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub const PM_REMOVE: u32 = 0x0001
+pub const MEM_COMMIT: u32 = 0x1000
+pub const MEM_RESERVE: u32 = 0x2000
+pub const MEM_RELEASE: u32 = 0x8000
+pub const PAGE_READWRITE: u32 = 0x04

@@ -1,0 +1,204 @@
+/// Patch-dependent data: signatures, RVAs and struct offsets. Defaults target Dota 2 client
+/// 7052 (December 2026, 7.42a). If a game update breaks them, drop an offsets.json next to the
+/// exe with the changed keys only; every key is optional.
+namespace bloodchanger
+
+struct Offsets {
+    // Signatures scanned in client.dll. Offsets are resolved RIP-relative (disp at +3, next instr at +7).
+    pub entity_system_sig: str,
+    pub entity_system_sig_alt: str,
+    pub view_render_sig: str,
+    pub view_matrix_sig: str,
+
+    // Fallback client.dll RVAs used when a signature no longer matches.
+    pub entity_system_rva: u64,
+    pub view_render_rva: u64,
+    pub legacy_view_matrix_rva: u64,
+
+    // If nonzero, the world-to-screen matrix is read at view_render + this offset and the
+    // automatic search is skipped. 0 means "search the view render object for it".
+    pub view_render_matrix_offset: u64,
+
+    // CGameEntitySystem / CEntityIdentity layout.
+    pub entity_system_first_identity: u64,
+    pub identity_entity: u64,
+    pub identity_schema: u64,
+    pub identity_handle: u64,
+    pub identity_next: u64,
+    pub schema_class_name: u64,
+    pub schema_name: u64,
+
+    // CGameSceneNode origin. Abs origin is tried first, the relative origin second.
+    pub origin_offset: u64,
+    pub origin_fallback_offset: u64,
+
+    // Schema field offsets inside the entity.
+    pub m_iHealth: u64,
+    pub m_iMaxHealth: u64,
+    pub m_iTeamNum: u64,
+    pub m_pGameSceneNode: u64,
+    pub m_flMana: u64,
+    pub m_flMaxMana: u64,
+    pub m_iCurrentLevel: u64,
+    pub m_bIsIllusion: u64,
+    pub m_iHeroID: u64,
+    pub m_bIsLocalPlayerController: u64,
+    pub m_hAssignedHero: u64,
+}
+
+fn Offsets.default() -> Offsets {
+    Offsets {
+        entity_system_sig: "48 8B 1D ? ? ? ? 48 89 1D ? ? ? ? 4C 63 B3",
+        entity_system_sig_alt: "48 89 0D ? ? ? ? E9 ? ? ? ? CC",
+        view_render_sig: "48 89 05 ? ? ? ? 48 8B C8 48 85 C0",
+        view_matrix_sig: "48 8D 0D ? ? ? ? 48 C1 E0 06",
+        entity_system_rva: 119940928u64, // 0x7262740
+        view_render_rva: 116200696u64, // 0x6ED14F8
+        legacy_view_matrix_rva: 0u64,
+        view_render_matrix_offset: 0u64,
+        entity_system_first_identity: 528u64, // 0x210
+        identity_entity: 0u64,
+        identity_schema: 8u64,
+        identity_handle: 16u64,
+        identity_next: 96u64, // 0x60
+        schema_class_name: 56u64, // 0x38
+        schema_name: 8u64,
+        origin_offset: 208u64, // 0xD0 m_vecAbsOrigin
+        origin_fallback_offset: 16u64, // 0x10 m_vecOrigin
+        m_iHealth: 844u64, // 0x34C
+        m_iMaxHealth: 840u64, // 0x348
+        m_iTeamNum: 999u64, // 0x3E7 (u8)
+        m_pGameSceneNode: 816u64, // 0x330
+        m_flMana: 3424u64, // 0xD60
+        m_flMaxMana: 3428u64, // 0xD64
+        m_iCurrentLevel: 3324u64, // 0xCFC
+        m_bIsIllusion: 3464u64, // 0xD88
+        m_iHeroID: 7832u64, // 0x1E98
+        m_bIsLocalPlayerController: 1912u64, // 0x778
+        m_hAssignedHero: 2324u64, // 0x914
+    }
+}
+
+@derive(std.Json, std.Default)
+struct OffsetsJson {
+    @std.Json(default: true) entity_system_sig: Option<str>,
+    @std.Json(default: true) entity_system_sig_alt: Option<str>,
+    @std.Json(default: true) view_render_sig: Option<str>,
+    @std.Json(default: true) view_matrix_sig: Option<str>,
+    @std.Json(default: true) entity_system_rva: Option<u64>,
+    @std.Json(default: true) view_render_rva: Option<u64>,
+    @std.Json(default: true) legacy_view_matrix_rva: Option<u64>,
+    @std.Json(default: true) view_render_matrix_offset: Option<u64>,
+    @std.Json(default: true) entity_system_first_identity: Option<u64>,
+    @std.Json(default: true) identity_entity: Option<u64>,
+    @std.Json(default: true) identity_schema: Option<u64>,
+    @std.Json(default: true) identity_handle: Option<u64>,
+    @std.Json(default: true) identity_next: Option<u64>,
+    @std.Json(default: true) schema_class_name: Option<u64>,
+    @std.Json(default: true) schema_name: Option<u64>,
+    @std.Json(default: true) origin_offset: Option<u64>,
+    @std.Json(default: true) origin_fallback_offset: Option<u64>,
+    @std.Json(default: true) m_iHealth: Option<u64>,
+    @std.Json(default: true) m_iMaxHealth: Option<u64>,
+    @std.Json(default: true) m_iTeamNum: Option<u64>,
+    @std.Json(default: true) m_pGameSceneNode: Option<u64>,
+    @std.Json(default: true) m_flMana: Option<u64>,
+    @std.Json(default: true) m_flMaxMana: Option<u64>,
+    @std.Json(default: true) m_iCurrentLevel: Option<u64>,
+    @std.Json(default: true) m_bIsIllusion: Option<u64>,
+    @std.Json(default: true) m_iHeroID: Option<u64>,
+    @std.Json(default: true) m_bIsLocalPlayerController: Option<u64>,
+    @std.Json(default: true) m_hAssignedHero: Option<u64>,
+}
+
+fn offsets_from_json(j: OffsetsJson) -> Offsets {
+    let d = Offsets.default()
+    Offsets {
+        entity_system_sig: (j.entity_system_sig ?? "48 8B 1D ? ? ? ? 48 89 1D ? ? ? ? 4C 63 B3").clone(),
+        entity_system_sig_alt: (j.entity_system_sig_alt ?? "48 89 0D ? ? ? ? E9 ? ? ? ? CC").clone(),
+        view_render_sig: (j.view_render_sig ?? "48 89 05 ? ? ? ? 48 8B C8 48 85 C0").clone(),
+        view_matrix_sig: (j.view_matrix_sig ?? "48 8D 0D ? ? ? ? 48 C1 E0 06").clone(),
+        entity_system_rva: j.entity_system_rva ?? d.entity_system_rva,
+        view_render_rva: j.view_render_rva ?? d.view_render_rva,
+        legacy_view_matrix_rva: j.legacy_view_matrix_rva ?? 0u64,
+        view_render_matrix_offset: j.view_render_matrix_offset ?? 0u64,
+        entity_system_first_identity: j.entity_system_first_identity ?? 528u64,
+        identity_entity: j.identity_entity ?? 0u64,
+        identity_schema: j.identity_schema ?? 8u64,
+        identity_handle: j.identity_handle ?? 16u64,
+        identity_next: j.identity_next ?? 96u64,
+        schema_class_name: j.schema_class_name ?? 56u64,
+        schema_name: j.schema_name ?? 8u64,
+        origin_offset: j.origin_offset ?? 208u64,
+        origin_fallback_offset: j.origin_fallback_offset ?? 16u64,
+        m_iHealth: j.m_iHealth ?? 844u64,
+        m_iMaxHealth: j.m_iMaxHealth ?? 840u64,
+        m_iTeamNum: j.m_iTeamNum ?? 999u64,
+        m_pGameSceneNode: j.m_pGameSceneNode ?? 816u64,
+        m_flMana: j.m_flMana ?? 3424u64,
+        m_flMaxMana: j.m_flMaxMana ?? 3428u64,
+        m_iCurrentLevel: j.m_iCurrentLevel ?? 3324u64,
+        m_bIsIllusion: j.m_bIsIllusion ?? 3464u64,
+        m_iHeroID: j.m_iHeroID ?? 7832u64,
+        m_bIsLocalPlayerController: j.m_bIsLocalPlayerController ?? 1912u64,
+        m_hAssignedHero: j.m_hAssignedHero ?? 2324u64,
+    }
+}
+
+fn load_offsets() -> Offsets needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("offsets.json")? {
+        let text = std.sys.Fs.read_text("offsets.json") catch {
+            std.sys.IoError { .. } => return Offsets.default(),
+            std.Malformed { .. } => return Offsets.default(),
+        }
+        let j = std.json.decode<OffsetsJson>(text) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.write_out("offsets.json is invalid, using built-in offsets\n")?
+                return Offsets.default()
+            }
+        }
+        return offsets_from_json(j)
+    }
+    Offsets.default()
+}
+
+test "Offsets defaults match the December 2026 (7052) Dota 2 dump" {
+    let o = Offsets.default()
+    assert o.entity_system_rva == 0x7262740u64
+    assert o.view_render_rva == 0x6ED14F8u64
+    assert o.m_iHealth == 0x34Cu64 && o.m_iMaxHealth == 0x348u64
+    assert o.m_iTeamNum == 0x3E7u64
+    assert o.m_pGameSceneNode == 0x330u64
+    assert o.m_flMana == 0xD60u64 && o.m_flMaxMana == 0xD64u64
+    assert o.m_iCurrentLevel == 0xCFCu64
+    assert o.m_bIsIllusion == 0xD88u64
+    assert o.m_iHeroID == 0x1E98u64
+    assert o.m_bIsLocalPlayerController == 0x778u64
+    assert o.m_hAssignedHero == 0x914u64
+    assert o.origin_offset == 0xD0u64 && o.origin_fallback_offset == 0x10u64
+}
+
+test "partial Offsets JSON overrides one key and keeps the rest" {
+    let partial = std.json.decode<OffsetsJson>("{\"m_iHealth\":900,\"entity_system_sig\":\"AA BB\"}") ?? OffsetsJson.default()
+    let o = offsets_from_json(partial)
+    assert o.m_iHealth == 900u64
+    assert o.entity_system_sig == "AA BB"
+    assert o.m_iMaxHealth == 840u64 && o.m_iTeamNum == 0x3E7u64
+    assert o.entity_system_rva == 0x7262740u64
+}
+
+test "shipped offsets.json decodes to the built-in defaults" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("offsets.json")?
+        let j = std.json.decode<OffsetsJson>(text)?
+        let o = offsets_from_json(j)
+        let d = Offsets.default()
+        assert o.entity_system_sig == d.entity_system_sig && o.view_render_sig == d.view_render_sig
+        assert o.entity_system_rva == d.entity_system_rva && o.view_render_rva == d.view_render_rva
+        assert o.m_iHealth == d.m_iHealth && o.m_iMaxHealth == d.m_iMaxHealth && o.m_iTeamNum == d.m_iTeamNum
+        assert o.m_flMana == d.m_flMana && o.m_flMaxMana == d.m_flMaxMana && o.m_bIsIllusion == d.m_bIsIllusion
+        assert o.m_hAssignedHero == d.m_hAssignedHero && o.m_bIsLocalPlayerController == d.m_bIsLocalPlayerController
+        assert o.origin_offset == d.origin_offset && o.origin_fallback_offset == d.origin_fallback_offset
+        assert o.view_render_matrix_offset == 0u64 && o.legacy_view_matrix_rva == 0u64
+    }
+}

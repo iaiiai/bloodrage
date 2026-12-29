@@ -1,0 +1,20 @@
+Package {
+    name: "bloodchanger"
+    version: "0.1.0"
+    entry: "bloodchanger.main"
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "OpenProcess", "CloseHandle", "ReadProcessMemory", "GetLastError",
+            "CreateToolhelp32Snapshot", "Module32FirstW", "Module32NextW",
+            "GetModuleHandleW", "GetTickCount64", "GetCurrentProcessId", "Sleep",
+            "FindWindowW", "GetWindowThreadProcessId", "GetClientRect", "ClientToScreen",
+            "GetForegroundWindow", "IsWindow", "IsWindowVisible", "IsIconic",
+            "GetAsyncKeyState", "SetProcessDPIAware",
+            "CreateWindowExW", "DestroyWindow", "ShowWindow", "UpdateLayeredWindow",
+            "GetDC", "ReleaseDC", "PeekMessageW",
+            "CreateCompatibleDC", "DeleteDC", "CreateDIBSection", "SelectObject", "DeleteObject",
+            "memset", "memcpy", "VirtualAlloc", "VirtualFree",
+        ]
+        windows: Link { libs: ["user32", "gdi32"] }
+    } }
+}

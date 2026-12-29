@@ -1,0 +1,138 @@
+/// Byte-pattern scanning ("48 8B 1D ? ? ? ? ...") and RIP-relative address resolution.
+/// Offsets in the wild change every patch, signatures usually survive longer.
+namespace bloodchanger
+
+pub const WILDCARD: u16 = 0x100
+
+fn hex_nibble(ch: u8) -> Option<u16> {
+    if ch >= 48u8 && ch <= 57u8 { return .Some((ch - 48u8).to_u16()) }
+    if ch >= 97u8 && ch <= 102u8 { return .Some((ch - 97u8 + 10u8).to_u16()) }
+    if ch >= 65u8 && ch <= 70u8 { return .Some((ch - 65u8 + 10u8).to_u16()) }
+    .None
+}
+
+/// Parses "48 8B ? ? 1D" into elements: 0..=255 for a byte, WILDCARD for '?'.
+fn parse_pattern(text: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    let at = 0u64
+    let n = text.len()
+    while at < n {
+        // skip spaces
+        while at < n && (text.byte(at) == 32u8 || text.byte(at) == 9u8) { at += 1 }
+        if at >= n { break }
+        if text.byte(at) == 63u8 {
+            out.push(WILDCARD)
+            at += 1
+            continue
+        }
+        if at + 1 < n {
+            let hi = hex_nibble(text.byte(at))
+            let lo = hex_nibble(text.byte(at + 1))
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push(h * 16u16 + l)
+                at += 2
+                continue
+            }
+        }
+        // Skip an unrecognized token so a malformed pattern cannot loop forever.
+        while at < n && text.byte(at) != 32u8 { at += 1 }
+    }
+    out
+}
+
+fn find_in(haystack: [u8], pattern: [u16]) -> Option<u64> {
+    let m = pattern.len()
+    let n = haystack.len()
+    if m == 0 || n < m { return .None }
+    let last = n - m
+    let i = 0u64
+    while i <= last {
+        let j = 0u64
+        while j < m {
+            let p = pattern[j]
+            if p != WILDCARD && haystack[i + j] != p.to_u8() { break }
+            j += 1
+        }
+        if j == m { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn read_i32_le(buf: [u8], at: u64) -> i32 {
+    let v = buf[at].to_u32()
+        | (buf[at + 1].to_u32() << 8)
+        | (buf[at + 2].to_u32() << 16)
+        | (buf[at + 3].to_u32() << 24)
+    v.to_i32()
+}
+
+/// Resolves a RIP-relative operand of the instruction matched at `match_off`.
+/// `disp_off` is where the 4-byte displacement starts and `next_off` is the distance from
+/// the instruction start to the next instruction. Returns an offset relative to the image
+/// base (RVA), since the image is mapped at its preferred base.
+fn resolve_rip(haystack: [u8], match_off: u64, disp_off: u64, next_off: u64) -> u64 {
+    let disp = read_i32_le(haystack, match_off + disp_off).to_i64()
+    (match_off.to_i64() + next_off.to_i64() + disp).to_u64()
+}
+
+/// Scans an image for a text pattern and resolves its RIP-relative reference.
+fn scan_rip(image: [u8], pattern_text: str, disp_off: u64, next_off: u64) -> Option<u64> {
+    let pattern = parse_pattern(pattern_text)
+    let at = find_in(image, pattern)?
+    .Some(resolve_rip(image, at, disp_off, next_off))
+}
+
+/// Scans an image for a text pattern and returns the match offset.
+fn scan_plain(image: [u8], pattern_text: str) -> Option<u64> {
+    let pattern = parse_pattern(pattern_text)
+    find_in(image, pattern)
+}
+
+test "parse_pattern reads hex bytes and wildcards" {
+    let p = parse_pattern("48 8B ? 0a FF")
+    assert p.len() == 5u64
+    assert p[0] == 0x48u16 && p[1] == 0x8Bu16 && p[2] == WILDCARD && p[3] == 0x0Au16 && p[4] == 0xFFu16
+    assert parse_pattern("").len() == 0u64
+    assert parse_pattern("  ").len() == 0u64
+}
+
+test "find_in matches exact and wildcard patterns" {
+    let hay: [u8; 10] = [0x90, 0x48, 0x8B, 0x1D, 0x11, 0x22, 0x33, 0x44, 0x4C, 0x63]
+    let pat = parse_pattern("48 8B 1D ? ? ? ? 4C 63")
+    assert find_in(hay, pat) is .Some(1)
+    let missing = parse_pattern("48 8B 2D")
+    assert find_in(hay, missing) is .None
+    let too_long = parse_pattern("48 8B 1D ? ? ? ? 4C 63 FF")
+    assert find_in(hay, too_long) is .None
+}
+
+test "resolve_rip computes target from displacement" {
+    // mov rbx, [rip+disp] at offset 0x10: 48 8B 1D disp32; next instruction at +7.
+    // disp = 0x100 -> target = 0x10 + 7 + 0x100 = 0x117
+    let hay: Vec<u8> = Vec.filled(32u64, 0u8)
+    hay[0x10] = 0x48
+    hay[0x11] = 0x8B
+    hay[0x12] = 0x1D
+    hay[0x13] = 0x00
+    hay[0x14] = 0x01
+    hay[0x15] = 0x00
+    hay[0x16] = 0x00
+    let pat = parse_pattern("48 8B 1D ? ? ? ?")
+    let at = find_in(hay, pat) ?? 999u64
+    assert at == 0x10u64
+    assert resolve_rip(hay, at, 3u64, 7u64) == 0x117u64
+}
+
+test "resolve_rip handles negative displacement" {
+    // lea rcx, [rip-0x2C] at offset 0x100: target = 0x100 + 7 - 0x2C = 0xDB
+    let hay: Vec<u8> = Vec.filled(512u64, 0u8)
+    hay[0x100] = 0x48
+    hay[0x101] = 0x8D
+    hay[0x102] = 0x0D
+    hay[0x103] = 0xD4
+    hay[0x104] = 0xFF
+    hay[0x105] = 0xFF
+    hay[0x106] = 0xFF
+    assert resolve_rip(hay, 0x100u64, 3u64, 7u64) == 0xDBu64
+}

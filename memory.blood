@@ -1,0 +1,131 @@
+/// Process and module access. Read-only: OpenProcess asks for VM_READ only.
+namespace bloodchanger
+
+fn read_bytes(process: u64, addr: u64, mut buf: [u8]) -> bool needs { Win32 } {
+    if process == 0 || addr == 0 || buf.len() == 0 { return false }
+    let got = 0u64
+    let ok = Win32.read_process_memory(process, addr, mut buf, buf.len(), mut got)
+    ok != 0 && got == buf.len()
+}
+
+fn read_u8(process: u64, addr: u64) -> Option<u8> needs { Win32 } {
+    let buf: [u8; 1] = [0]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    .Some(buf[0])
+}
+
+fn read_u16(process: u64, addr: u64) -> Option<u16> needs { Win32 } {
+    let buf: [u8; 2] = [0, 0]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    .Some(buf[0].to_u16() | (buf[1].to_u16() << 8))
+}
+
+fn read_u32(process: u64, addr: u64) -> Option<u32> needs { Win32 } {
+    let buf: [u8; 4] = [0, 0, 0, 0]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    .Some(
+        buf[0].to_u32()
+            | (buf[1].to_u32() << 8)
+            | (buf[2].to_u32() << 16)
+            | (buf[3].to_u32() << 24),
+    )
+}
+
+fn read_i32(process: u64, addr: u64) -> Option<i32> needs { Win32 } {
+    let v = read_u32(process, addr)?
+    .Some(v.to_i32())
+}
+
+fn read_u64(process: u64, addr: u64) -> Option<u64> needs { Win32 } {
+    let buf: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    let v = 0u64
+    for i in 0..8u64 {
+        v = v | (buf[i].to_u64() << (i * 8u64))
+    }
+    .Some(v)
+}
+
+fn read_f32(process: u64, addr: u64) -> Option<f32> needs { Win32 } {
+    let bits = read_u32(process, addr)?
+    .Some(std.f32.from_bits(bits))
+}
+
+fn read_vec3(process: u64, addr: u64) -> Option<Vec3> needs { Win32 } {
+    let buf: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if !read_bytes(process, addr, mut buf) { return .None }
+    .Some(Vec3 {
+        x: std.f32.from_bits(le_u32(buf, 0)),
+        y: std.f32.from_bits(le_u32(buf, 4)),
+        z: std.f32.from_bits(le_u32(buf, 8)),
+    })
+}
+
+fn le_u32(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32()
+        | (buf[at + 1].to_u32() << 8)
+        | (buf[at + 2].to_u32() << 16)
+        | (buf[at + 3].to_u32() << 24)
+}
+
+fn empty_module_entry() -> ModuleEntry32W {
+    ModuleEntry32W {
+        size: 0,
+        module_id: 0,
+        process_id: 0,
+        global_count: 0,
+        process_count: 0,
+        base_addr: 0,
+        base_size: 0,
+        pad: 0,
+        module_handle: 0,
+        module_name: [0u16; 256],
+        exe_path: [0u16; 260],
+    }
+}
+
+fn module_name_equals(entry: ModuleEntry32W, name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n >= 256 { return false }
+    for i in 0..n {
+        let w = entry.module_name[i]
+        if w >= 128u16 { return false }
+        let lower = if w >= 65u16 && w <= 90u16 {
+            w + 32u16
+        } else {
+            w
+        }
+        if lower != name.byte(i).to_u16() { return false }
+    }
+    entry.module_name[n] == 0u16
+}
+
+/// Finds a loaded module's base address and image size by case-insensitive name ("client.dll").
+fn module_info(process: u64, pid: u32, name: str) -> Option<(u64, u32)> needs { Win32 } {
+    if process == 0 { return .None }
+    let snapshot = Win32.create_toolhelp32_snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    if snapshot == INVALID_HANDLE_VALUE { return .None }
+    let entry = empty_module_entry()
+    entry.size = std.mem.size_of<ModuleEntry32W>().to_u32()
+    let found: Option<(u64, u32)> = .None
+    if Win32.module32_first_w(snapshot, mut entry) != 0 {
+        loop {
+            if module_name_equals(entry, name) {
+                found = .Some((entry.base_addr, entry.base_size))
+                break
+            }
+            if Win32.module32_next_w(snapshot, mut entry) == 0 { break }
+        }
+    }
+    let _ = Win32.close_handle(snapshot)
+    found
+}
+
+/// Reads a whole module image so signatures can be scanned without touching the game's
+/// protection or code. Returns None if the image cannot be read in one piece.
+fn read_module_image(process: u64, base: u64, size: u32) -> Option<Vec<u8>> needs { Win32 } {
+    if size == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(size.to_u64(), 0u8)
+    if !read_bytes(process, base, mut buf.items.slice_mut(0u64, size.to_u64())) { return .None }
+    .Some(move buf)
+}

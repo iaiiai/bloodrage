@@ -1,0 +1,326 @@
+/// Live self-tests: build a fake Dota 2 memory layout inside this process, then drive the real
+/// Win32 code paths (OpenProcess + ReadProcessMemory, identity walk, hero refresh, view-matrix
+/// discovery) against it. No Dota 2 needed.
+namespace bloodchanger
+
+fn p8(addr: u64, v: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(v)
+}
+
+fn p32(addr: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(v)
+}
+
+fn p64(addr: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr).write(v)
+}
+
+fn pf32(addr: u64, v: f32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(std.f32.to_bits(v))
+}
+
+fn pbytes(addr: u64, bytes: [u8]) needs { std.Unsafe } {
+    for i in 0..bytes.len() {
+        std.ffi.MutPtr.from_raw<u8>(addr + i).write(bytes[i])
+    }
+}
+
+fn pvec3(addr: u64, x: f32, y: f32, z: f32) needs { std.Unsafe } {
+    pf32(addr, x)
+    pf32(addr + 4u64, y)
+    pf32(addr + 8u64, z)
+}
+
+fn pmatrix(addr: u64, words: [u32; 16]) needs { std.Unsafe } {
+    for i in 0..16u64 {
+        std.ffi.MutPtr.from_raw<u32>(addr + i * 4u64).write(words[i])
+    }
+}
+
+/// Synthetic world-to-screen matrix: camera 1200 units behind the hero, pitched down, 16:9, 60 deg FOV.
+fn demo_matrix() -> Matrix4 {
+    let sy = 1.7320508f32
+    let sx = sy / (1920.0f32 / 1080.0f32)
+    Matrix4 { m: [
+        sx, 0.0, 0.0, 0.0,
+        0.0, sy * 0.6, sy * 0.8, 0.0,
+        0.0, 0.8, -0.6, 1200.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// Lays out a fake game inside `mem`: controller + local hero + live enemy + dead enemy.
+/// Returns the entity system pointer. All offsets come from `o`, so the real schema offsets
+/// are what gets exercised.
+fn build_fake_game(mem: u64, o: Offsets) needs { std.Unsafe } {
+    // Regions inside the 0x10000-byte allocation (no overlaps: each hero entity spans
+    // offsets up to +0x1E9C, so hero entities sit 0x2000 bytes apart):
+    //   0x0000 identity: local controller
+    //   0x0080 identity: local hero
+    //   0x0100 identity: enemy hero
+    //   0x0180 identity: dead enemy hero
+    //   0x0300 player controller entity
+    //   0x1000 local hero entity       scene node 0x7000
+    //   0x3000 enemy hero entity       scene node 0x7040
+    //   0x5000 dead enemy hero entity  scene node 0x7080 (only the fallback origin offset is filled)
+    //   0x7400 schema binding controller, 0x7440 schema binding hero
+    //   0x7500 class name object controller, 0x7520 class name object hero
+    //   0x7600 string "C_DOTAPlayerController", 0x7640 string "C_DOTA_BaseNPC_Hero"
+    //   0x8000 entity system (first identity pointer at +entity_system_first_identity)
+
+    // --- schema binding chain (identity -> binding -> name object -> C string) ---
+    p64(mem + 0x7400u64 + o.schema_class_name, mem + 0x7500u64)
+    p64(mem + 0x7440u64 + o.schema_class_name, mem + 0x7520u64)
+    p64(mem + 0x7500u64 + o.schema_name, mem + 0x7600u64)
+    p64(mem + 0x7520u64 + o.schema_name, mem + 0x7640u64)
+    pbytes(mem + 0x7600u64, [67u8, 95, 68, 79, 84, 65, 80, 108, 97, 121, 101, 114, 67, 111, 110, 116, 114, 111, 108, 108, 101, 114, 0])
+    pbytes(mem + 0x7640u64, [67u8, 95, 68, 79, 84, 65, 95, 66, 97, 115, 101, 78, 80, 67, 95, 72, 101, 114, 111, 0])
+
+    // --- identities: entity, binding, handle, next ---
+    let id_ctrl = mem + 0x0000u64
+    p64(id_ctrl + o.identity_entity, mem + 0x0300u64)
+    p64(id_ctrl + o.identity_schema, mem + 0x7400u64)
+    p32(id_ctrl + o.identity_handle, 3u32)
+    p64(id_ctrl + o.identity_next, mem + 0x0080u64)
+
+    let id_local = mem + 0x0080u64
+    p64(id_local + o.identity_entity, mem + 0x1000u64)
+    p64(id_local + o.identity_schema, mem + 0x7440u64)
+    p32(id_local + o.identity_handle, 5u32) // index 5, serial 0
+    p64(id_local + o.identity_next, mem + 0x0100u64)
+
+    let id_enemy = mem + 0x0100u64
+    p64(id_enemy + o.identity_entity, mem + 0x3000u64)
+    p64(id_enemy + o.identity_schema, mem + 0x7440u64)
+    p32(id_enemy + o.identity_handle, 0x0010_0006u32) // index 6, nonzero serial bits
+    p64(id_enemy + o.identity_next, mem + 0x0180u64)
+
+    let id_dead = mem + 0x0180u64
+    p64(id_dead + o.identity_entity, mem + 0x5000u64)
+    p64(id_dead + o.identity_schema, mem + 0x7440u64)
+    p32(id_dead + o.identity_handle, 7u32)
+    p64(id_dead + o.identity_next, 0u64) // end of list
+
+    p64(mem + 0x8000u64 + o.entity_system_first_identity, id_ctrl)
+
+    // --- player controller entity ---
+    let ctrl = mem + 0x0300u64
+    p8(ctrl + o.m_bIsLocalPlayerController, 1u8)
+    p32(ctrl + o.m_hAssignedHero, 5u32) // handle index 5 = local hero
+    p8(ctrl + o.m_iTeamNum, 2u8)
+
+    // --- local hero (team 2) at (0,0,0) ---
+    let local = mem + 0x1000u64
+    p32(local + o.m_iHealth, 950u32)
+    p32(local + o.m_iMaxHealth, 1200u32)
+    p8(local + o.m_iTeamNum, 2u8)
+    p64(local + o.m_pGameSceneNode, mem + 0x7000u64)
+    pf32(local + o.m_flMana, 300.0f32)
+    pf32(local + o.m_flMaxMana, 500.0f32)
+    p32(local + o.m_iCurrentLevel, 11u32)
+    p32(local + o.m_iHeroID, 14u32)
+    p8(local + o.m_bIsIllusion, 0u8)
+    pvec3(mem + 0x7000u64 + o.origin_offset, 0.0f32, 0.0f32, 0.0f32)
+
+    // --- enemy hero (team 3) at (300, 100, 0), abs origin ---
+    let enemy = mem + 0x3000u64
+    p32(enemy + o.m_iHealth, 400u32)
+    p32(enemy + o.m_iMaxHealth, 800u32)
+    p8(enemy + o.m_iTeamNum, 3u8)
+    p64(enemy + o.m_pGameSceneNode, mem + 0x7040u64)
+    pf32(enemy + o.m_flMana, 120.0f32)
+    pf32(enemy + o.m_flMaxMana, 300.0f32)
+    p32(enemy + o.m_iCurrentLevel, 9u32)
+    p32(enemy + o.m_iHeroID, 2u32)
+    p8(enemy + o.m_bIsIllusion, 0u8)
+    pvec3(mem + 0x7040u64 + o.origin_offset, 300.0f32, 100.0f32, 0.0f32)
+
+    // --- dead enemy hero at (-250, 50, 0), only the fallback origin offset is filled ---
+    let dead = mem + 0x5000u64
+    p32(dead + o.m_iHealth, 0u32)
+    p32(dead + o.m_iMaxHealth, 700u32)
+    p8(dead + o.m_iTeamNum, 3u8)
+    p64(dead + o.m_pGameSceneNode, mem + 0x7080u64)
+    pf32(dead + o.m_flMana, 0.0f32)
+    pf32(dead + o.m_flMaxMana, 0.0f32)
+    p32(dead + o.m_iCurrentLevel, 8u32)
+    p32(dead + o.m_iHeroID, 35u32)
+    p8(dead + o.m_bIsIllusion, 1u8)
+    pvec3(mem + 0x7080u64 + o.origin_fallback_offset, -250.0f32, 50.0f32, 0.0f32)
+}
+
+test "scan_entities reads a fake game through real ReadProcessMemory calls" {
+    provide { Win32 } {
+        provide { std.Unsafe } {
+            let mem = Win32.virtual_alloc(0u64, 0x10000u64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            assert mem != 0u64
+            let o = Offsets.default()
+            build_fake_game(mem, o)
+            let pid = Win32.get_current_process_id()
+            let proc = Win32.open_process(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid)
+            assert proc != 0u64
+
+            let cache = ClassCache.new()
+            let res = scan_entities(proc, mem + 0x8000u64, o, mut cache)
+            assert res.identities == 4u32
+            assert res.heroes.len() == 3u64
+            assert res.local_hero_found
+            assert res.local_team == 2u8
+            assert res.local_handle == 5u32
+
+            let local = res.heroes[0]
+            assert local.is_local && local.index == 5u32 && local.hero_id == 14
+            assert local.health == 950 && local.max_health == 1200 && local.level == 11
+            assert local.team == 2u8 && !local.is_illusion
+            assert local.mana == 300.0f32 && local.max_mana == 500.0f32
+            assert local.pos.is_zero()
+
+            let enemy = res.heroes[1]
+            assert !enemy.is_local && enemy.index == 6u32 && enemy.hero_id == 2
+            assert enemy.health == 400 && enemy.max_health == 800 && enemy.team == 3u8
+            assert enemy.pos.x == 300.0f32 && enemy.pos.y == 100.0f32 && enemy.pos.z == 0.0f32
+
+            let dead = res.heroes[2]
+            assert !dead.is_local && dead.index == 7u32 && dead.health == 0 && dead.is_illusion
+            assert dead.pos.x == -250.0f32 && dead.pos.y == 50.0f32
+            assert cache.hero_name_ptr == mem + 0x7640u64 && cache.controller_name_ptr == mem + 0x7600u64
+
+            // ESP over the scanned heroes: only the live enemy should produce a box.
+            let boxes = build_esp(demo_matrix(), res.heroes, res.local_team, 1920, 1080, Config.default())
+            assert boxes.len() == 1u64
+            assert boxes[0].name == "Axe" && !boxes[0].is_ally
+
+            // Refresh picks up changed fields without a full walk.
+            pf32(mem + 0x3000u64 + o.m_flMana, 55.0f32)
+            p32(mem + 0x3000u64 + o.m_iHealth, 123u32)
+            let enemy_h = res.heroes[1]
+            assert refresh_hero(proc, mut enemy_h, o)
+            assert enemy_h.mana == 55.0f32 && enemy_h.health == 123
+            // A corrupted entity makes refresh fail so the caller rescans.
+            p32(mem + 0x3000u64 + o.m_iMaxHealth, 0u32)
+            assert !refresh_hero(proc, mut enemy_h, o)
+
+            let _ = Win32.close_handle(proc)
+            let _ = Win32.virtual_free(mem, 0u64, MEM_RELEASE)
+        }
+    }
+}
+
+test "discover_matrix finds a matrix inside an object referenced by the view render object" {
+    provide { Win32 } {
+        provide { std.Unsafe } {
+            let mem = Win32.virtual_alloc(0u64, 0x10000u64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+            assert mem != 0u64
+            let o = Offsets.default()
+            let pid = Win32.get_current_process_id()
+            let proc = Win32.open_process(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, 0, pid)
+            assert proc != 0u64
+
+            // view_render global -> object at +0x0800; object field +0x40 -> per-view object at +0x2000;
+            // matrix lives at per-view + 0x1238 (4-byte aligned, deliberately not 16-byte aligned).
+            let view_global = mem + 0x0100u64
+            let view_obj = mem + 0x0800u64
+            let per_view = mem + 0x2000u64
+            let matrix_at_addr = per_view + 0x1238u64
+            p64(view_global, view_obj)
+            p64(view_obj + 0x40u64, per_view)
+            // Decoys: zeros and the raw matrix words copied at the start of per_view.
+            let m = demo_matrix()
+            let words = matrix_words(m)
+            pmatrix(per_view, words)
+            pmatrix(matrix_at_addr, words)
+
+            let resolved = Resolved {
+                entity_system_global: 0u64,
+                view_render_global: view_global,
+                legacy_matrix: .None,
+                entity_source: "test",
+                view_source: "test",
+                matrix_source: "test",
+            }
+
+            // The copy at per_view + 0 (first 64 bytes of the object) is found first; the
+            // interesting part is that the depth-1 pointer chase works and returns a readable matrix.
+            let found = discover_matrix(proc, resolved, o, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1920.0f32, 1080.0f32)
+            assert found.is_some()
+            let addr = found ?? 0u64
+            assert addr == per_view || addr == matrix_at_addr
+            let got = read_matrix(proc, addr) ?? zero_matrix()
+            assert std.f32.abs(got.m[0] - m.m[0]) < 0.0001f32
+            assert std.f32.abs(got.m[11] - 1200.0f32) < 0.001f32
+
+            // An explicit pin in offsets.json wins and reads the pinned slot directly.
+            let view_obj2 = mem + 0x4000u64
+            p64(view_global, view_obj2)
+            pmatrix(view_obj2 + 0x40u64, words)
+            let pinned = Offsets { view_render_matrix_offset: 0x40u64, ..Offsets.default() }
+            let found2 = discover_matrix(proc, resolved, pinned, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1920.0f32, 1080.0f32)
+            assert found2 is .Some(a2) && a2 == view_obj2 + 0x40u64
+
+            // Legacy static matrix is preferred when present and valid.
+            let legacy_addr = mem + 0x6000u64
+            pmatrix(legacy_addr, words)
+            let resolved2 = Resolved {
+                entity_system_global: 0u64,
+                view_render_global: view_global,
+                legacy_matrix: .Some(legacy_addr),
+                entity_source: "test",
+                view_source: "test",
+                matrix_source: "test",
+            }
+            let found3 = discover_matrix(proc, resolved2, o, Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1920.0f32, 1080.0f32)
+            assert found3 is .Some(a3) && a3 == legacy_addr
+
+            let _ = Win32.close_handle(proc)
+            let _ = Win32.virtual_free(mem, 0u64, MEM_RELEASE)
+        }
+    }
+}
+
+fn write_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xFFu32).to_u8()
+    buf[at + 1u64] = ((v >> 8) & 0xFFu32).to_u8()
+    buf[at + 2u64] = ((v >> 16) & 0xFFu32).to_u8()
+    buf[at + 3u64] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+test "resolve_offsets scans a synthetic client.dll image for all three signatures" {
+    // Image: 0x2000 bytes with one instruction per signature.
+    let img: Vec<u8> = Vec.filled(0x2000u64, 0u8)
+    // entity_system sig "48 8B 1D ? ? ? ?" at 0x100 referencing 0x800 -> disp = 0x800 - 0x107
+    // Full dumper signatures, with RIP displacements pointing at 0x800 / 0x900 / 0xA00.
+    let es_pat = parse_pattern("48 8B 1D ? ? ? ? 48 89 1D ? ? ? ? 4C 63 B3")
+    let put = 0x100u64
+    for i in 0..es_pat.len() {
+        if es_pat[i] != WILDCARD { img[put + i] = es_pat[i].to_u8() }
+    }
+    let disp1 = (0x800i64 - 0x107i64).to_u32()
+    write_u32_le(mut img, put + 3u64, disp1)
+    let vr_pat = parse_pattern("48 89 05 ? ? ? ? 48 8B C8 48 85 C0")
+    let put2 = 0x200u64
+    for i in 0..vr_pat.len() {
+        if vr_pat[i] != WILDCARD { img[put2 + i] = vr_pat[i].to_u8() }
+    }
+    let disp2 = (0x900i64 - 0x207i64).to_u32()
+    write_u32_le(mut img, put2 + 3u64, disp2)
+    let vm_pat = parse_pattern("48 8D 0D ? ? ? ? 48 C1 E0 06")
+    let put3 = 0x300u64
+    for i in 0..vm_pat.len() {
+        if vm_pat[i] != WILDCARD { img[put3 + i] = vm_pat[i].to_u8() }
+    }
+    let disp3 = (0xA00i64 - 0x307i64).to_u32()
+    write_u32_le(mut img, put3 + 3u64, disp3)
+
+    let r = resolve_offsets(img, 0x1000_0000u64, Offsets.default())
+    assert r.entity_source == "sig" && r.entity_system_global == 0x1000_0800u64
+    assert r.view_source == "sig" && r.view_render_global == 0x1000_0900u64
+    assert r.legacy_matrix is .Some(a) && a == 0x1000_0A00u64
+    assert r.matrix_source == "static"
+
+    // With no signatures the built-in RVAs are used.
+    let blank: Vec<u8> = Vec.filled(0x400u64, 0u8)
+    let r2 = resolve_offsets(blank, 0x1000_0000u64, Offsets.default())
+    assert r2.entity_source == "rva-fallback" && r2.entity_system_global == 0x1000_0000u64 + 0x7262740u64
+    assert r2.view_source == "rva-fallback" && r2.view_render_global == 0x1000_0000u64 + 0x6ED14F8u64
+    assert r2.legacy_matrix is .None && r2.matrix_source == "view-render-scan"
+}
